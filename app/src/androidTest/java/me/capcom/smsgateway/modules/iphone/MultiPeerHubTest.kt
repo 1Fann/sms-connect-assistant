@@ -143,24 +143,55 @@ class MultiPeerHubTest {
         assertFalse(received.has("job"))
     }
 
-    @Test fun changedSubscriptionRequiresOperatorAndCannotReuseDraftAlias() {
+    @Test fun replacementKeepsSlotAndRejectsStaleDraftUntilConfirmed() {
         val token=PrivateStore.token();val id=enroll(token)
         hub.sync(token,packet())
         val old=hub.lines().single{it["deviceId"]==id && it["slot"]==1}
         hub.sync(token,packet(mapOf(1 to 99)))
         assertFalse(hub.line(old["lineId"] as String)!!["smsAvailable"] as Boolean)
         val replacement=hub.lines().single{it["subscriptionId"]==99}
-        assertNotEquals(old["lineId"],replacement["lineId"])
+        assertEquals(old["lineId"],replacement["lineId"])
+        assertEquals(old["id"],replacement["id"])
+        assertEquals(2,hub.lines().count { it["deviceId"]==id })
+        assertEquals(false,hub.lines().single { it["deviceId"]==id && it["slot"]==2 }["present"])
         assertEquals(false,replacement["confirmed"])
         assertTrue(runCatching{hub.queue(UUID.randomUUID().toString(),"x","y",replacement["id"] as Int)}.isFailure)
         hub.confirmLine(replacement["lineId"] as String)
         assertEquals(true,hub.line(replacement["lineId"] as String)!!["smsAvailable"])
+        assertTrue(runCatching { hub.queue(UUID.randomUUID().toString(),"x","y",old["id"] as Int,old["simBinding"] as String) }.isFailure)
         val local=hub.allLines().single{it["deviceId"]=="server"&&it["slot"]==1}
         hub.bindLocalSend("iphone:fixture",local["id"] as Int,local["lineId"] as String)
         localSlots[1]=88
         hub.allLines()
         assertEquals(31,hub.expectedSub("iphone:fixture",1))
         assertTrue(runCatching{hub.bindLocalSend("iphone:fixture",local["id"] as Int)}.isFailure)
+    }
+
+    @Test fun slotTakeoverPreservesConfigurationAndNeverRetargetsQueuedSms() {
+        val token=PrivateStore.token()
+        val device=enroll(token)
+        hub.sync(token,historyPacket("before replacement"))
+        fun slot()=hub.lines().single{it["deviceId"]==device && it["slot"]==1}
+        val initial=slot()
+        val id=initial["lineId"] as String
+        val alias=initial["id"] as Int
+        hub.renameLine(alias,"Personal")
+        hub.configureLine(id,"default")
+        hub.configureLine(id,"follow-slot")
+        val job=UUID.randomUUID().toString()
+        hub.queue(job,"fixture","queued",alias)
+        val replacement=mapOf(1 to 99,2 to 42)
+        assertFalse(hub.sync(token,packet(replacement)).has("job"))
+        assertEquals("failed",hub.sent(job)?.state)
+        assertEquals(id,slot()["lineId"]);assertEquals(alias,slot()["id"])
+        assertEquals(true,slot()["confirmed"]);assertEquals(true,slot()["isDefault"])
+        assertEquals("Personal",slot()["simName"])
+        assertEquals(2,hub.lines().size)
+        hub.sync(token,packet(emptyMap()))
+        assertFalse(slot()["present"] as Boolean)
+        hub.sync(token,packet(replacement))
+        assertTrue(slot()["smsAvailable"] as Boolean)
+        assertEquals("测试设备 · 卡 1",hub.page(Long.MAX_VALUE).single().lineLabel)
     }
 
     @Test fun revokeAndRejoinRotatesCredentialWithoutDroppingHistory() {

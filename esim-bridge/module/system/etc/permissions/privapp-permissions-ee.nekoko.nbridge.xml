@@ -1,0 +1,7 @@
+<permissions>
+    <privapp-permissions package="ee.nekoko.nbridge">
+        <permission name="android.permission.READ_PRIVILEGED_PHONE_STATE" />
+        <permission name="android.permission.MODIFY_PHONE_STATE" />
+        <permission name="android.permission.READ_PHONE_STATE" />
+    </privapp-permissions>
+</permissions>

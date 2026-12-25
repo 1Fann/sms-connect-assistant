@@ -13,3 +13,9 @@ Major third-party components include AndroidX, Kotlin, Ktor, Netty, OkHttp,
 Conscrypt, acme4j, Google libphonenumber, libphonenumber-js, React, and Vite.
 Their licenses apply independently; dependency versions are declared in
 Gradle files and pwa/package.json / pwa/pnpm-lock.yaml.
+
+The eSIM web app includes jsQR 1.4.0 by the jsQR contributors (Apache-2.0).
+Source https://github.com/cozmo/jsQR . Its license is in pwa/public/esim/jsqr-LICENSE.txt.
+The ES10 provisioning flow follows GSMA SGP.22 and references NekokoLPA2 (MIT).
+The SM-DP+ HTTPS client includes public live RSP CA certificates from the
+Osmocom eUICC Developer Manual at https://euicc-manual.osmocom.org/docs/pki/ci/ .

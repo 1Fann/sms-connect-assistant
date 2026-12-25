@@ -8,7 +8,7 @@ import './style.css';
 import {NameEditor} from './NameEditor';
 import {SimNames} from './SimNames';
 type Phone={id:string,name:string};
-import {canSendOn,isPresentSim,lineKey,lineOptionName,preferredSmsLine,type SimLine} from './lines';
+import {canSendOn,isCurrentSlot,isPresentSim,lineKey,lineOptionName,preferredSmsLine,type SimLine} from './lines';
 import {Icon,Avatar} from './Icons';
 import {listTime,groupEnd,showDate,sectionTime} from './presentation';
 import {reconcile} from './reconcile';
@@ -193,6 +193,7 @@ function App(){
   return (kind==='phones'?devices.find(p=>p.id===id)?.name:lines.find(s=>String(s.id)===id)?.simName)??name.trim();
  }
  function messageSource(m:Sms){
+  if(m.lineLabel)return m.lineLabel;
   const line=sims.find(s=>s.id===m.sim);
   if(line)return line.phoneName+' · '+line.simName;
   if(m.sim!=null && m.sim>104)return '原设备 · 历史线路';
@@ -205,10 +206,10 @@ function App(){
   if(!existing&&(!draft.trim()||!address||!sim))return;
   const selected=sims.find(s=>existing?(existing.lineId?s.lineId===existing.lineId:s.id===existing.sim):isPresentSim(s)&&lineKey(s)===sim);
   if(!selected||!canSendOn(selected)){setError('所选手机或 SIM 卡离线，请选择可用线路');return}
-  const m:Sms=existing||{id:crypto.randomUUID(),address,body:draft,date:Date.now(),incoming:false,read:true,sim:selected.id,lineId:selected.lineId,state:'local'};
+  const m:Sms=existing||{id:crypto.randomUUID(),address,body:draft,date:Date.now(),incoming:false,read:true,sim:selected.id,lineId:selected.lineId,simBinding:selected.simBinding,lineLabel:selected.name,state:'local'};
   if(!existing){localStorage.setItem('sms.last-line',lineKey(selected));setOutgoing(p=>[...p,m]);setDraft('');setActive(address);setScreen('chat')}
   sending.current=true;setBusy(true);setError('');
-  try{const result=await api<{state:Sms['state'],error?:string}>('send',{id:m.id,address:m.address,body:m.body,...(selected.lineId?{lineId:selected.lineId}:{sim:String(m.sim)})});setOutgoing(p=>mergeOutgoing(p,[{...m,...result}]))}
+  try{const result=await api<{state:Sms['state'],error?:string}>('send',{id:m.id,address:m.address,body:m.body,simBinding:m.simBinding,...(selected.lineId?{lineId:selected.lineId}:{sim:String(m.sim)})});setOutgoing(p=>mergeOutgoing(p,[{...m,...result}]))}
   catch(e){setOutgoing(p=>mergeOutgoing(p,[{...m,state:'unknown'}]));fail(e)}finally{sending.current=false;setBusy(false);void refresh()}
  }
  const [filter,setFilter]=useState<'all'|'unread'|'deleted'>('all'),[menu,setMenu]=useState(false),[editing,setEditing]=useState(false);
@@ -278,8 +279,8 @@ function App(){
  const lastOutgoing=current.map(m=>m.incoming).lastIndexOf(false);
  const navigation=useNavigation(screen,listPage,detailPage,()=>{setSheet(false);setMessageMenu(null);setMenu(false);setEditMenu(false);setActive(null);setScreen('messages');setError('')});
  const back=navigation.back;
- const presentLines=sims.filter(isPresentSim);
- const selectedLine=presentLines.find(line=>lineKey(line)===sim);
+ const currentSlots=sims.filter(isCurrentSlot);
+ const selectedLine=currentSlots.find(line=>lineKey(line)===sim);
  const newMessage=()=>{setSim(preferredSmsLine(sims,localStorage.getItem('sms.last-line')));setActive(null);setRecipient('');setDraft('');setScreen('new');setError('');setMenu(false);setEditMenu(false);setPinEditing(false)};
  async function markSelected(){
   if(busy||mutation.current)return;mutation.current=true;setBusy(true);
@@ -348,7 +349,7 @@ function App(){
    <div ref={end}/>
   </section>
   <form className="composer" ref={composer} onSubmit={e=>{e.preventDefault();nearBottom.current=true;void send()}}>
-   <label className="sim-control">发送线路 <select aria-label="发送线路" value={sim} onChange={e=>setSim(e.target.value)}>{!selectedLine&&<option value={sim} disabled>{sim?'原线路不可用':presentLines.length?'请选择发送线路':'无可用 SIM'}</option>}{presentLines.map(s=><option value={lineKey(s)} key={s.id} disabled={!canSendOn(s)}>{lineOptionName(s)}</option>)}</select></label>
+   <label className="sim-control">发送线路 <select aria-label="发送线路" value={sim} onChange={e=>setSim(e.target.value)}>{!selectedLine&&<option value={sim} disabled>{sim?'原线路不可用':currentSlots.length?'请选择发送线路':'无可用 SIM'}</option>}{currentSlots.map(s=><option value={lineKey(s)} key={s.id} disabled={!canSendOn(s)}>{lineOptionName(s)}</option>)}</select></label>
    {draft.length>2000&&<p className="draft-limit">超过 2000 字，请删减后发送（当前 {draft.length} 字）</p>}<div className="composer-row"><button type="button" className="glass circle options-button" aria-label="短信选项" onClick={()=>setSheet(true)}><Icon name="plus"/></button><div className="input-capsule glass"><textarea ref={textarea} aria-label="短信内容" rows={1} placeholder={'短信 · '+(selectedLine?.name||'SMS')} onPointerDown={e=>{if(e.pointerType==='touch'&&document.activeElement!==e.currentTarget)e.currentTarget.focus({preventScroll:true})}} value={draft} maxLength={2000} onChange={e=>setDraft(e.target.value)}/><button aria-label="发送短信" className="send" disabled={busy||!draft.trim()||draft.length>2000||(!selectedLine||!canSendOn(selectedLine))||(screen==='new'&&!recipient.trim())}><Icon name="send" size={24}/></button></div></div>
   </form>
  </div>}
@@ -383,7 +384,7 @@ function App(){
  </dialog>
  <dialog ref={dialog} className="options-sheet" {...optionsMotion}>
   <div className="sheet-content"><button className="sheet-close circle" aria-label="关闭短信选项" onClick={()=>setSheet(false)}><Icon name="close" size={20}/></button><Avatar name={current.find(m=>m.name)?.name} large/><h2>{screen==='chat'?title:'短信选项'}</h2>
-  {screen==='chat'&&<p>{formatPhone(active||'',region)}</p>}<label className="sheet-line">发送线路<select aria-label="选项中的发送线路" value={sim} onChange={e=>setSim(e.target.value)}>{!selectedLine&&<option value={sim} disabled>{sim?'原线路不可用':presentLines.length?'请选择发送线路':'无可用 SIM'}</option>}{presentLines.map(s=><option value={lineKey(s)} key={s.id} disabled={!canSendOn(s)}>{lineOptionName(s)}</option>)}</select></label>{screen==='chat'&&<><div className="sheet-line alert-toggle"><span>隐藏提醒</span><button type="button" className="ios-switch" role="switch" aria-label="隐藏提醒" aria-checked={!!meta.get(active!)?.muted} disabled={busy} onClick={()=>void act([active!],meta.get(active!)?.muted?'unmute':'mute')}><span/></button></div><p className="mute-note">只停止此对话在助手中的 iPhone 推送，短信仍会正常接收。安卓本机通知不受影响。</p>{error&&<p className="dialog-error">{error}</p>}</>}<p className="sheet-note">通过 Android 手机发送文字短信。附件、iMessage 与语音暂不支持。</p><button className="primary" onClick={()=>setSheet(false)}>完成</button></div>
+  {screen==='chat'&&<p>{formatPhone(active||'',region)}</p>}<label className="sheet-line">发送线路<select aria-label="选项中的发送线路" value={sim} onChange={e=>setSim(e.target.value)}>{!selectedLine&&<option value={sim} disabled>{sim?'原线路不可用':currentSlots.length?'请选择发送线路':'无可用 SIM'}</option>}{currentSlots.map(s=><option value={lineKey(s)} key={s.id} disabled={!canSendOn(s)}>{lineOptionName(s)}</option>)}</select></label>{screen==='chat'&&<><div className="sheet-line alert-toggle"><span>隐藏提醒</span><button type="button" className="ios-switch" role="switch" aria-label="隐藏提醒" aria-checked={!!meta.get(active!)?.muted} disabled={busy} onClick={()=>void act([active!],meta.get(active!)?.muted?'unmute':'mute')}><span/></button></div><p className="mute-note">只停止此对话在助手中的 iPhone 推送，短信仍会正常接收。安卓本机通知不受影响。</p>{error&&<p className="dialog-error">{error}</p>}</>}<p className="sheet-note">通过 Android 手机发送文字短信。附件、iMessage 与语音暂不支持。</p><button className="primary" onClick={()=>setSheet(false)}>完成</button></div>
  </dialog>
  </>}{error&&<div role="alert" className="error"><span>{error}</span><button aria-label="关闭提示" onClick={()=>setError('')}><Icon name="close" size={18}/></button></div>}
  </main>

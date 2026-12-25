@@ -1,5 +1,6 @@
 package me.capcom.smsgateway.modules.iphone
 
+import me.capcom.smsgateway.modules.esim.esimRoutes
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -259,6 +260,7 @@ class IphoneService : Service() {
                     }
                 }
                 routing {
+                    esimRoutes(this@IphoneService, store, pairingLimit)
                     post("/peer/link") {
                         if(!pairingLimit.allow())return@post call.respond(HttpStatusCode.TooManyRequests)
                         val bearer=call.request.header("Authorization")?.removePrefix("Bearer ").orEmpty()
@@ -366,7 +368,8 @@ class IphoneService : Service() {
                             val m=it.message
                             val address=it.recipients.firstOrNull()?.phoneNumber ?: return@let null
                             val result = messageState(id)
-                            SmsRow(id.removePrefix("iphone:"),address,history.format(address),if(call.attributes[smsGrant].allows("contacts.read"))runCatching { directory.resolveName(address){d->allows(call,d)} }.getOrNull() ?: history.contact(address) else null,m.textContent?.text ?: "",m.createdAt,false,true,hub.localSendAlias(id,m.simNumber),result["state"]!!,error=result["error"])
+                            val (sim,lineLabel)=hub.localSendLine(id,m.simNumber)
+                            SmsRow(id.removePrefix("iphone:"),address,history.format(address),if(call.attributes[smsGrant].allows("contacts.read"))runCatching { directory.resolveName(address){d->allows(call,d)} }.getOrNull() ?: history.contact(address) else null,m.textContent?.text ?: "",m.createdAt,false,true,sim,result["state"]!!,error=result["error"],lineLabel=lineLabel)
                         } } + hub.outgoing(nodes(call)))
                     }
                     post("/api/read") { val b=call.json(); if(visibleAddresses(call).none {PhoneIdentity.normalize(it)==PhoneIdentity.normalize(b["address"].orEmpty())})return@post call.respond(HttpStatusCode.Forbidden); store.markScopedRead(smsScope(call),PhoneIdentity.normalize(b["address"]!!), minOf(b["time"]!!.toLong(), System.currentTimeMillis())); call.respond(mapOf("ok" to true)) }
@@ -398,6 +401,7 @@ class IphoneService : Service() {
                         require(b["id"]?.matches(Regex("[a-fA-F0-9-]{36}")) == true)
                         val number = PhoneIdentity.normalize(b["address"] ?: "")
                         val body = b["body"] ?: ""
+                        val expectedBinding = b["simBinding"]?.also { require(it.matches(Regex("[a-f0-9]{64}"))) }
                         val lineId = b["lineId"]
                         val selected = lineId?.let { requireNotNull(hub.line(it)) { "线路不存在" } }
                         val sim = if(selected==null)b["sim"]?.toInt() else (selected["id"] as Number).toInt()
@@ -408,22 +412,27 @@ class IphoneService : Service() {
                             if(!sendLimit.allow())return@post call.respond(HttpStatusCode.TooManyRequests)
                             if(hub.sent(b["id"]!!)==null && hub.allLines().none{it["id"]==sim && it["online"]==true})return@post call.respond(HttpStatusCode.ServiceUnavailable,mapOf("error" to "共享手机或所选线路离线"))
                             store.reserve(id,PrivateStore.hash("$number\u0000$sim\u0000$body"))
-                            val row=hub.queue(b["id"]!!,number,body,sim)
+                            val row=hub.queue(b["id"]!!,number,body,sim,expectedBinding)
                             return@post call.respond(HttpStatusCode.Accepted,mapOf("id" to row.id,"state" to row.state))
                         }
                         require(sim != null)
                         val fingerprint = PrivateStore.hash("$number\u0000$sim\u0000$body")
                         if(!sendLimit.allow()) return@post call.respond(HttpStatusCode.TooManyRequests)
-                        store.enqueueOnce(id,fingerprint,{messages.getMessage(id)!=null}) { val slot=hub.bindLocalSend(id,sim,lineId); messages.enqueueMessage(SendRequest(EntitySource.Local,
+                        store.enqueueOnce(id,fingerprint,{messages.getMessage(id)!=null}) { val slot=hub.bindLocalSend(id,sim,lineId,expectedBinding); messages.enqueueMessage(SendRequest(EntitySource.Local,
                             Message(id, MessageContent.Text(body), listOf(number), false, Date()),
                             SendParams(true, true, slot, null, null, null))) }
                         call.respond(HttpStatusCode.Accepted, messageState(id))
                     }
                     get("/api/send/{id}") { val id=call.parameters["id"]!!; require(id.matches(Regex("[a-fA-F0-9-]{36}"))); call.respond(hub.sent(id,nodes(call))?.let {mapOf("id" to id,"state" to it.state)} ?: if(allows(call,"server"))messageState("iphone:$id") else mapOf("id" to id,"state" to "unknown")) }
+                    get("/esim/") {
+                        val document = assets.open("iphone/esim/index.html").use { it.readBytes() }
+                        call.respondBytes(document, ContentType.Text.Html)
+                    }
                     get("/{path...}") {
+                        if(call.request.path()=="/esim")return@get call.respondRedirect("/esim/")
                         if(call.request.path()=="/phone" || call.request.path().startsWith("/phone/"))
                             return@get call.respondRedirect("https://$host:8444/phone/")
-                        val path = call.parameters.getAll("path")?.joinToString("/").orEmpty().ifBlank { "index.html" }
+                        val path = call.parameters.getAll("path")?.joinToString("/").orEmpty().ifBlank { "index.html" }.let { if(it.trimEnd('/')=="esim") "esim/index.html" else it }
                         if(path.contains("..") || path.contains('\\')) return@get call.respond(HttpStatusCode.NotFound)
                         val bytes = try { assets.open("iphone/$path").use { it.readBytes() } } catch (_: Exception) { return@get call.respond(HttpStatusCode.NotFound) }
                         val type = when(path.substringAfterLast('.')) { "html" -> ContentType.Text.Html; "js" -> ContentType.Application.JavaScript; "css" -> ContentType.Text.CSS; "json", "webmanifest" -> ContentType.Application.Json; "png" -> ContentType.Image.PNG; "svg" -> ContentType.parse("image/svg+xml"); else -> ContentType.Application.OctetStream }

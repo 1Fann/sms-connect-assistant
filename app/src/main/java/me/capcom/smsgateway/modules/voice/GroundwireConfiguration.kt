@@ -3,7 +3,7 @@ package me.capcom.smsgateway.modules.voice
 import android.content.Context
 import me.capcom.smsgateway.modules.iphone.SecretVault
 
-/** Explicit stable-line mappings. A replaced SIM or an unconfigured peer must never inherit a route. */
+/** Explicit device and slot routes. A slot must authorize its current SIM before dialing. */
 data class GroundwireRoute(val lineId:String,val deviceId:String,val slot:Int,val subscriptionId:Int,val prefix:String)
 class GroundwireConfiguration(context:Context,preferencesName:String="commlink-groundwire") {
     private val prefs=context.getSharedPreferences(preferencesName,0)
@@ -35,7 +35,7 @@ class GroundwireConfiguration(context:Context,preferencesName:String="commlink-g
         }
         fun matchesBinding(route:GroundwireRoute,row:Map<String,Any>) =
             row["deviceId"]==route.deviceId && (row["slot"] as? Number)?.toInt()==route.slot &&
-                (row["followSlot"]==true || (row["lineId"]==route.lineId &&
+                (row["slotBound"]==true || row["followSlot"]==true || (row["lineId"]==route.lineId &&
                     (row["subscriptionId"] as? Number)?.toInt()==route.subscriptionId)) &&
                 row["present"]==true && row["confirmed"]==true
 

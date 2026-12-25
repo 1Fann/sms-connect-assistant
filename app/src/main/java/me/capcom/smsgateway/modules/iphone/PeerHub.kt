@@ -14,7 +14,7 @@ import java.util.UUID
 class PeerHub internal constructor(val ctx: Context, databaseName:String="paired-phone.db",
     private val registry:DeviceRegistry=DeviceRegistry(ctx),
     private val directory:()->DirectoryService={DirectoryService.get(ctx)}
-): SQLiteOpenHelper(ctx,databaseName,null,3) {
+): SQLiteOpenHelper(ctx,databaseName,null,4) {
     private val gson=Gson()
     val paired get()=devices().any { it["id"]!="server" }
 
@@ -33,6 +33,7 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
             } }
         }
         if(old<3) upgradeRegistry(db)
+        else if(old<4) registry.migrateSlots(db)
     }
 
     // SQLiteOpenHelper runs schema migration and user_version change in one transaction.
@@ -120,6 +121,7 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         } else {
             val id=UUID.randomUUID().toString()
             db.execSQL("INSERT INTO devices(device,auth,label,model,push_after) VALUES(?,?,?,?,?)",arrayOf(id,digest,model.ifBlank{"共享手机"},model,System.currentTimeMillis()))
+            registry.observe(db,id,emptyMap())
         }
         db.execSQL("DELETE FROM invitations WHERE pending_auth=?",arrayOf(digest))
     }
@@ -146,20 +148,44 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
     }
     fun lines()=allLines().filter{it["deviceId"]!="server"}
     fun line(id:String)=allLines().firstOrNull{it["lineId"]==id}
-    fun localHistory(row:SmsRow):SmsRow {
-        val alias=row.sourceSubscription?.let { scalar("SELECT alias FROM lines WHERE device='server' AND sub=?",it.toString())?.toInt() }
-        return row.copy(sim=alias?:row.sim,sourceSubscription=null)
+    private data class SmsLine(val alias:Int?,val label:String)
+
+    private fun subscriptionLines(device:String):Map<Int,SmsLine> = readableDatabase.rawQuery("""
+        SELECT h.sub,NULL,h.phone_name || ' · ' || h.sim_name FROM sim_history h WHERE h.device=?
+        UNION ALL
+        SELECT l.sub,CASE WHEN l.present=1 THEN l.alias END,d.label || ' · ' || l.name
+        FROM lines l JOIN devices d ON d.device=l.device WHERE l.device=? AND l.sub>=0
+        ORDER BY 2
+    """.trimIndent(),arrayOf(device,device)).use { c ->
+        buildMap {
+            while(c.moveToNext())put(c.getInt(0),SmsLine(if(c.isNull(1))null else c.getInt(1),c.getString(2)))
+        }
     }
+
+    fun localHistory(row:SmsRow):SmsRow = localHistory(listOf(row)).single()
     fun localHistory(rows:List<SmsRow>):List<SmsRow> {
         if(rows.isEmpty())return rows
-        // A page needs one registry read, not one SQLite query per SMS.
-        val aliases=readableDatabase.rawQuery("SELECT sub,alias FROM lines WHERE device='server'",null).use { c->
-            buildMap<Int,Int> { while(c.moveToNext())put(c.getInt(0),c.getInt(1)) }
+        val bindings=subscriptionLines("server")
+        return rows.map { row ->
+            val line=bindings[row.sourceSubscription]
+            row.copy(sim=if(line!=null)line.alias else row.sim,sourceSubscription=null,lineLabel=line?.label)
         }
-        return rows.map { row->row.copy(sim=aliases[row.sourceSubscription]?:row.sim,sourceSubscription=null) }
     }
-    fun localSendAlias(requestId:String,oldSlot:Int?):Int? =
-        scalar("SELECT alias FROM lines JOIN sms_bindings USING(sub) WHERE device='server' AND request_id=?",requestId)?.toInt() ?: oldSlot
+
+    fun localSendLine(requestId:String,oldSlot:Int?):Pair<Int?,String?> =
+        readableDatabase.rawQuery("""
+            SELECT CASE WHEN l.sub=b.sub AND l.present=1 THEN l.alias END,
+                CASE WHEN l.sub=b.sub THEN d.label || ' · ' || l.name
+                     ELSE h.phone_name || ' · ' || h.sim_name END
+            FROM sms_bindings b
+            LEFT JOIN lines l ON l.device='server' AND l.slot=b.slot
+            LEFT JOIN devices d ON d.device=l.device
+            LEFT JOIN sim_history h ON h.device='server' AND h.slot=b.slot AND h.sub=b.sub
+            WHERE b.request_id=?
+        """.trimIndent(),arrayOf(requestId)).use { c ->
+            if(c.moveToFirst())(if(c.isNull(0))null else c.getInt(0)) to c.getString(1) else oldSlot to null
+        }
+
     @Synchronized fun isRemote(alias:Int)=scalar("SELECT device FROM lines WHERE alias=?",alias.toString())?.let{it!="server"} ?: (alias in 101..104)
     @Synchronized fun deviceOfAlias(alias:Int):String? {
         if(alias in 1..4)registry.refreshLocal(writableDatabase)
@@ -205,38 +231,21 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
             "first" -> db.execSQL("UPDATE lines SET sort_order=(SELECT min(sort_order)-1 FROM lines) WHERE line_id=?",arrayOf(lineId))
             "confirm" -> {require(target["present"]==true);confirmLine(lineId)}
             "follow-slot","confirm-sim" -> {
-                require(target["present"]==true)
                 registry.setSlotTakeover(db,target["deviceId"] as String,target["slot"] as Int,lineId,action=="follow-slot")
             }
             else -> throw IllegalArgumentException("未知线路操作")
         }
     }
 
-    /** Only the Android administrator can move an identity, and only away from
-     * an absent source. Retain numeric aliases for archived and legacy rows. */
-    @Synchronized fun moveIdentity(oldId:String,newId:String) {
-        val known=allLines()
-        val old=known.single { it["lineId"]==oldId }
-        val next=known.single { it["lineId"]==newId }
-        require(old["present"]==false && next["present"]==true && next["deviceOnline"]==true && oldId!=newId)
-        val db=writableDatabase
-        db.beginTransaction()
-        try {
-            db.execSQL("UPDATE lines SET line_id=?,enabled=0 WHERE line_id=?",arrayOf(UUID.randomUUID().toString(),oldId))
-            db.execSQL("UPDATE lines SET line_id=?,name=?,confirmed=1,enabled=1,sort_order=? WHERE line_id=?",
-                arrayOf(oldId,old["simName"],old["sortOrder"],newId))
-            db.execSQL("UPDATE line_preferences SET line_id=? WHERE line_id=?",arrayOf(oldId,newId))
-            db.setTransactionSuccessful()
-        } finally { db.endTransaction() }
-    }
-
     @Synchronized fun confirmLine(lineId:String) {
         writableDatabase.execSQL("UPDATE lines SET confirmed=1 WHERE line_id=? AND present=1",arrayOf(lineId))
     }
-    @Synchronized fun bindLocalSend(requestId:String,alias:Int,lineId:String?=null):Int {
+    @Synchronized fun bindLocalSend(requestId:String,alias:Int,lineId:String?=null,expectedBinding:String?=null):Int {
         val line=allLines().single{it["id"]==alias && it["deviceId"]=="server" && it["smsAvailable"]==true && (lineId==null || it["lineId"]==lineId)}
         val slot=line["slot"] as Int
-        bindSubmission(requestId,slot,line["subscriptionId"] as Int)
+        val sub=line["subscriptionId"] as Int
+        require(expectedBinding==null || line["simBinding"]==expectedBinding) { "所选卡槽的 SIM 已变化，请重新选择" }
+        bindSubmission(requestId,slot,sub)
         return slot
     }
     @Synchronized fun bindSubmission(requestId:String,slot:Int,sub:Int) {
@@ -248,16 +257,37 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
             if(c.moveToFirst()){require(c.getInt(0)==slot);c.getInt(1)} else null
         }
 
-    private fun rows(sql:String,args:Array<String>?=null):List<SmsRow> = readableDatabase.rawQuery(sql,args).use {
-        buildList { while(it.moveToNext())add(gson.fromJson(it.getString(0),SmsRow::class.java)) }
+    private fun rows(sql:String,args:Array<String>?=null,withLabels:Boolean=false):List<SmsRow> = readableDatabase.rawQuery(sql,args).use {
+        val legacyLines by lazy { legacySmsLines() }
+        val currentSubscriptions by lazy {
+            readableDatabase.rawQuery("SELECT alias,sub FROM lines WHERE present=1",null).use { c ->
+                buildMap { while(c.moveToNext())put(c.getInt(0),c.getInt(1)) }
+            }
+        }
+        buildList { while(it.moveToNext()) {
+            val row=gson.fromJson(it.getString(0),SmsRow::class.java)
+            if(!withLabels) {
+                add(row)
+            } else {
+                val legacy=if(row.lineLabel==null)legacyLines[row.sim] else null
+                val sub=row.sourceSubscription ?: legacy?.sub
+                val alias=if(sub==null || currentSubscriptions[row.sim]==sub)row.sim else null
+                add(row.copy(sim=alias,lineLabel=row.lineLabel ?: legacy?.label,sourceSubscription=null))
+            }
+        } }
     }
+    private data class ArchivedSmsLine(val sub:Int,val label:String)
+    private fun legacySmsLines():Map<Int,ArchivedSmsLine> = readableDatabase.rawQuery(
+        "SELECT legacy_alias,sub,phone_name || ' · ' || sim_name FROM sim_history WHERE legacy_alias IS NOT NULL",null
+    ).use { c -> buildMap { while(c.moveToNext())put(c.getInt(0),ArchivedSmsLine(c.getInt(1),c.getString(2))) } }
+
     // All rows returned by a paged query must be in scope before LIMIT is applied.
     private fun scope(devices:Set<String>?):String = when {
         devices==null -> ""
         devices.isEmpty() -> " AND 0"
         else -> devices.joinToString(prefix=" AND device IN (",postfix=")") { DatabaseUtils.sqlEscapeString(it) }
     }
-    fun page(before:Long,devices:Set<String>?=null)=rows("SELECT row FROM history WHERE seq<?"+scope(devices)+" ORDER BY seq DESC LIMIT 200",arrayOf(before.toString()))
+    fun page(before:Long,devices:Set<String>?=null)=rows("SELECT row FROM history WHERE seq<?"+scope(devices)+" ORDER BY seq DESC LIMIT 200",arrayOf(before.toString()),withLabels=true)
     fun forEachBadgeRow(devices:Set<String>,consume:(SmsBadgeRow)->Unit) {
         // Read only authorized rows; Gson skips body/name fields for this projection.
         // No pagination cap: older unread conversations still contribute to the badge.
@@ -274,12 +304,13 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         val device=if(id.startsWith("xia:"))"peer" else id.substringBeforeLast(':')
         return scalar("SELECT seq FROM history WHERE device=? AND source_id=?",device,id.substringAfterLast(':'))!!.toLong()
     }
-    fun outgoing(devices:Set<String>?=null)=rows("SELECT row FROM sends WHERE 1"+scope(devices)+" ORDER BY rowid DESC LIMIT 100")
+    fun outgoing(devices:Set<String>?=null)=rows("SELECT row FROM sends WHERE 1"+scope(devices)+" ORDER BY rowid DESC LIMIT 100",withLabels=true)
     fun sent(id:String,devices:Set<String>?=null)=rows("SELECT row FROM sends WHERE id=?"+scope(devices),arrayOf(id)).firstOrNull()
-    @Synchronized fun queue(id:String,address:String,body:String,sim:Int):SmsRow {
+    @Synchronized fun queue(id:String,address:String,body:String,sim:Int,expectedBinding:String?=null):SmsRow {
         sent(id)?.let {require(it.address==address && it.body==body && it.sim==sim);return it}
         val line=lines().singleOrNull{it["id"]==sim && it["smsAvailable"]==true} ?: throw IllegalArgumentException("手机或线路不可用")
-        val row=SmsRow(id,address,address,null,body,System.currentTimeMillis(),false,true,sim,"accepted")
+        require(expectedBinding==null || line["simBinding"]==expectedBinding) { "所选卡槽的 SIM 已变化，请重新选择" }
+        val row=SmsRow(id,address,address,null,body,System.currentTimeMillis(),false,true,sim,"accepted",sourceSubscription=line["subscriptionId"] as Int,lineLabel=line["name"] as String)
         writableDatabase.execSQL("INSERT INTO sends(id,row,sub,phase,device,slot,address) VALUES(?,?,?,'queued',?,?,?)",
             arrayOf(id,gson.toJson(row),line["subscriptionId"],line["deviceId"],line["slot"],address))
         return row
@@ -330,16 +361,26 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         try{
             registry.observe(db,device,slots)
             val pushAfter = if (list.length() > 0) scalar("SELECT push_after FROM devices WHERE device=?", device)!!.toLong() else 0L
+            val bindings=if(list.length()>0)subscriptionLines(device) else emptyMap()
+            val liveSlots by lazy {
+                db.rawQuery("SELECT l.slot,l.alias,d.label || ' · ' || l.name FROM lines l JOIN devices d ON l.device=d.device WHERE l.device=? AND l.present=1",arrayOf(device)).use { c ->
+                    buildMap { while(c.moveToNext())put(c.getInt(0),SmsLine(c.getInt(1),c.getString(2))) }
+                }
+            }
+            val legacyLines by lazy { legacySmsLines() }
             for(i in 0 until list.length()) {
                 val r=receivedRow(requireNotNull(list.optJSONObject(i)))
                 val source=r.id.removePrefix("sms:").toLong()
-                val exists=scalar("SELECT seq FROM history WHERE device=? AND source_id=?",device,source.toString())!=null
-                if(!exists && r.incoming && r.date>=pushAfter) db.execSQL("INSERT OR IGNORE INTO push_events(device,id,address) VALUES(?,?,?)",arrayOf(device,source,r.address))
-                val alias = if(r.sourceSubscription!=null) scalar("SELECT alias FROM lines WHERE device=? AND sub=?",device,r.sourceSubscription.toString())?.toInt()
-                    else r.sim?.let{scalar("SELECT alias FROM lines WHERE device=? AND slot=? AND present=1",device,it.toString())?.toInt()}
+                val previous=rows("SELECT row FROM history WHERE device=? AND source_id=?",arrayOf(device,source.toString())).firstOrNull()
+                if(previous==null && r.incoming && r.date>=pushAfter) db.execSQL("INSERT OR IGNORE INTO push_events(device,id,address) VALUES(?,?,?)",arrayOf(device,source,r.address))
+                val line=if(r.sourceSubscription!=null)bindings[r.sourceSubscription]
+                    else liveSlots[r.sim]
                 val publicId=(if(device=="peer")"xia" else device)+":"+source
-                val json=gson.toJson(r.copy(id=publicId,sim=alias,sourceSubscription=null))
-                if(exists) db.execSQL("UPDATE history SET row=?,address=? WHERE device=? AND source_id=?",arrayOf(json,r.address,device,source))
+                val alias=previous?.sim ?: line?.alias
+                val legacy=if(previous?.lineLabel==null)legacyLines[previous?.sim] else null
+                val label=previous?.lineLabel ?: legacy?.label ?: line?.label
+                val json=gson.toJson(r.copy(id=publicId,sim=alias,sourceSubscription=previous?.sourceSubscription ?: legacy?.sub ?: r.sourceSubscription ?: if(previous==null)slots[r.sim] else null,lineLabel=label))
+                if(previous!=null) db.execSQL("UPDATE history SET row=?,address=? WHERE device=? AND source_id=?",arrayOf(json,r.address,device,source))
                 else db.execSQL("INSERT INTO history(device,source_id,row,address) VALUES(?,?,?,?)",arrayOf(device,source,json,r.address))
             }
             val response=JSONObject().put("deviceId",device).put("protocol",minOf(3,protocol))

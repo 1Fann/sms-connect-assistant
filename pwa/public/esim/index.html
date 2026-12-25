@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f4f6f8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/esim/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/esim/icon.png">
+<link rel="stylesheet" href="/esim/style.css">
+<script defer src="/esim/app.js"></script>
+<title>互联 eSIM</title>
+</head>
+<body>
+<main>
+  <header class="topbar">
+    <div><p class="eyebrow">通讯互联</p><h1>互联 eSIM</h1></div>
+    <button id="refresh" class="icon-button" type="button" aria-label="刷新卡片" disabled><span aria-hidden="true">↻</span></button>
+  </header>
+  <section id="startup" class="empty-card"><span class="spinner" aria-hidden="true"></span><p>正在连接主设备</p></section>
+  <section id="login" class="surface login" hidden>
+    <h2>连接主设备</h2>
+    <p>在安卓的互联设置生成三分钟配对码。</p>
+    <form id="pair"><label for="code">配对码</label><input id="code" autocomplete="off" autocapitalize="none" required pattern="[a-fA-F0-9]{12}" maxlength="12" placeholder="12 位配对码"><button type="submit" class="primary">请求配对</button></form>
+  </section>
+  <section id="content" hidden>
+    <nav class="slots" aria-label="选择卡槽">
+      <button class="slot-button" type="button" data-slot="1" aria-pressed="false">
+        <span class="slot-icon" aria-hidden="true"><span class="chip"></span></span><span class="slot-label"><strong>卡槽 1</strong><small id="slot1Hint">等待读取</small></span><span class="slot-indicator"></span>
+      </button>
+      <button class="slot-button" type="button" data-slot="2" aria-pressed="false">
+        <span class="slot-icon" aria-hidden="true"><span class="chip"></span></span><span class="slot-label"><strong>卡槽 2</strong><small id="slot2Hint">等待读取</small></span><span class="slot-indicator"></span>
+      </button>
+    </nav>
+    <div id="connection" class="connection" data-state="idle"><span id="dot" aria-hidden="true"></span><div><strong id="stateTitle">等待读取</strong><p id="stateMessage" aria-live="polite"></p></div></div>
+    <section id="empty" class="surface empty-card" hidden><span class="empty-icon chip" aria-hidden="true"></span><h2 id="emptyTitle">等待读取</h2><p id="emptyMessage"></p><button id="read" class="primary" type="button">读取卡内配置</button></section>
+    <div id="card" hidden>
+      <button id="download" class="primary download-button" type="button" hidden>＋ 下载 eSIM</button>
+      <section id="activeSection" class="profile-section">
+        <div class="section-heading"><h2>当前启用</h2><span id="activeCount"></span></div>
+        <div id="activeProfiles" class="profile-list"></div>
+      </section>
+      <section id="otherSection" class="profile-section">
+        <div class="section-heading"><h2>其他配置</h2><span id="count"></span></div>
+        <div id="profiles" class="profile-list"></div>
+      </section>
+    </div>
+    <button id="logout" class="quiet-button" type="button">退出此设备</button>
+  </section>
+  <p id="error" class="error" role="alert" hidden></p>
+  <p id="toast" class="toast" role="status" hidden></p>
+</main>
+<dialog id="confirm">
+  <div class="dialog-heading"><h2>切换 eSIM</h2><button id="cancel" class="close-button" type="button" aria-label="取消">×</button></div>
+  <p id="confirmText" class="dialog-detail"></p>
+  <p id="confirmNumber" class="dialog-number"></p>
+  <p>切换可能暂时中断安卓手机的蜂窝连接，请确保主设备已连接 Wi-Fi，且当前没有通话。</p>
+  <button id="apply" class="primary" type="button">确认切换</button>
+</dialog>
+<dialog id="numberDialog">
+  <div class="dialog-heading"><h2>编辑手机号</h2><button id="numberCancel" class="close-button" type="button" aria-label="取消">×</button></div>
+  <p id="numberProfile"></p>
+  <form id="numberForm">
+    <label for="numberInput">国际电话号码</label>
+    <input id="numberInput" type="tel" inputmode="tel" autocomplete="off" maxlength="40" placeholder="+国家区号 手机号">
+    <p class="help-text">以 + 和国家区号开头，留空可删除号码备注。</p>
+    <p id="numberError" class="error" role="alert" hidden></p>
+    <button id="numberSave" type="submit" class="primary">保存号码</button>
+  </form>
+</dialog>
+<dialog id="deleteDialog">
+  <div class="dialog-heading"><h2>删除 eSIM</h2><button id="deleteCancel" class="close-button" type="button" aria-label="取消">×</button></div>
+  <p id="deleteProfile" class="dialog-detail"></p>
+  <p id="deleteIccid" class="dialog-number"></p>
+  <p>配置将从实体 eSIM 卡永久移除。原激活码可能无法再次使用。</p>
+  <label class="check-row"><input id="deleteAck" type="checkbox">我确认删除这张配置</label>
+  <button id="deleteApply" class="primary danger-button" type="button" disabled>永久删除</button>
+</dialog>
+<dialog id="downloadDialog">
+  <div class="dialog-heading"><h2>下载 eSIM</h2><button id="downloadCancel" class="close-button" type="button" aria-label="取消">×</button></div>
+  <p id="downloadSlot" class="dialog-detail"></p>
+  <form id="downloadForm" autocomplete="off">
+    <label for="activationCode">运营商激活码</label>
+    <textarea id="activationCode" required rows="2" maxlength="1000" placeholder="LPA:1$服务器地址$匹配码" spellcheck="false" autocapitalize="none" autocomplete="off"></textarea>
+    <label class="photo-input" for="qrImage">从相册选取二维码<input id="qrImage" type="file" accept="image/*"></label>
+    <label for="confirmationCode">确认码（运营商要求时填写）</label>
+    <input id="confirmationCode" type="password" maxlength="64" autocomplete="off">
+    <p class="help-text">下载后可在配置列表中选择启用。下载期间请保持红米联网。</p>
+    <p id="downloadError" class="error" role="alert" hidden></p>
+    <button id="downloadApply" type="submit" class="primary">下载并安装</button>
+  </form>
+</dialog>
+</body>
+</html>
+

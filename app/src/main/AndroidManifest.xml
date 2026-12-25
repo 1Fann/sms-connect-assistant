@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <queries>
+        <provider android:authorities="ee.nekoko.nbridge.provider" />
         <package android:name="com.fann.voicesip.dualsim" />
         <package android:name="io.github.sparkcyf.voicesipagent" />
     </queries>

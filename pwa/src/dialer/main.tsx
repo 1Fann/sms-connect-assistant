@@ -10,7 +10,7 @@ import {useViewport} from '../viewport';
 import {useContactEditorDock} from './contactEditorViewport';
 import {useMissedBadge} from './missedBadge';
 import {refreshPushKeys} from '../pushKeys';
-import {isPresentSim,lineStatus} from '../lines';
+import {isCurrentSlot,lineStatus} from '../lines';
 import type {NativeRoute} from './groundwire';
 
 type Startup = {session:Session, devices:Device[], lines:Line[], routes?:NativeRoute[]};
@@ -95,7 +95,7 @@ function App(){
  if(startup.stage==='pair')return <main className="pair"><img src="/phone/icon-192.png" width="80" alt=""/><h1>互联电话</h1><p>{waiting?'请在安卓主机上确认设备和权限':'输入安卓主机生成的三分钟配对码'}</p>
    {!waiting&&<form onSubmit={async e=>{e.preventDefault();try{await request('pair',{code});setCode('');wait(true);setMessage('')}catch(ex){setMessage(err(ex))}}}><input required aria-label="配对码" autoCapitalize="none" autoComplete="off" value={code} onChange={e=>setCode(e.target.value.trim())}/><button className="primary">请求配对</button></form>}{message&&<p role="alert">{message}</p>}</main>;
  const {devices=[],lines=[],routes}=data??{};
- const sorted=lines.filter(isPresentSim).sort((a,b)=>(order.indexOf(a.lineId)+1||99999)-(order.indexOf(b.lineId)+1||99999));
+ const sorted=lines.filter(isCurrentSlot).sort((a,b)=>(order.indexOf(a.lineId)+1||99999)-(order.indexOf(b.lineId)+1||99999));
  const can=(p:string)=>session?.permissions.includes(p)===true;
  return <><main id="phone-app" className={'phone-app'+(searching?' searching':'')+(tab==='设置'?' settings-page':'')} aria-busy={connecting} inert={connecting}>{message&&<p role="status">{message}</p>}
    <div hidden={tab!==keypadTab}><Calling lines={sorted} liveRoutes={routes} number={number} setNumber={setNumber} enabled={can('calls.dial')} connecting={connecting} lineHint={lineHint} openSettings={()=>switchTab('设置')}/></div>

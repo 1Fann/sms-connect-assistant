@@ -8,7 +8,7 @@ import me.capcom.smsgateway.helpers.SubscriptionsHelper
 import com.google.i18n.phonenumbers.PhoneNumberUtil
 
 data class SmsRow(val id: String, val address: String, val display: String, val name: String?, val body: String,
-    val date: Long, val incoming: Boolean, val read: Boolean, val sim: Int?, val state: String, val creator: String? = null, val error: String? = null, val sourceSubscription: Int? = null)
+    val date: Long, val incoming: Boolean, val read: Boolean, val sim: Int?, val state: String, val creator: String? = null, val error: String? = null, val sourceSubscription: Int? = null, val lineLabel: String? = null)
 
 class SmsHistory(private val context: Context, private val store: PrivateStore) {
     fun forEachBadgeRow(consume:(SmsBadgeRow)->Unit) {

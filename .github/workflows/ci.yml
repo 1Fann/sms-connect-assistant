@@ -40,4 +40,4 @@ jobs:
         with:
           gradle-version: '8.8'
       - name: Test and build without release credentials
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :app:assembleDebug :esim-bridge:assembleDebug --no-daemon

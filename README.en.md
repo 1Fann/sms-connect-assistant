@@ -25,6 +25,7 @@ Download the release, follow the installation guide, grant the requested permiss
 - [Devices and lines](docs/MULTI_PHONE.md)
 - [Contacts and calls](docs/COMMLINK-DIRECTORY.md)
 - [Voice setup](docs/VOICE.en.md)
+- [CommLink eSIM](docs/ESIM.md)
 - [Security](SECURITY.md)
 
 ## License

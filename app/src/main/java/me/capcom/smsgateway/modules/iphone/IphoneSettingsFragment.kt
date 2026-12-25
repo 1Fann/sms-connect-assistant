@@ -51,15 +51,15 @@ class IphoneSettingsFragment : me.capcom.smsgateway.ui.settings.BasePreferenceFr
         action("生成三分钟配对码") { AlertDialog.Builder(ctx).setTitle("配对码").setMessage(IphoneService.newCode()).setPositiveButton("确定",null).show() }
         action("确认待配对的 iPhone", IphoneService.pending().ifEmpty { "暂无请求；在 iPhone 输入配对码后刷新" }) {
             val ticket=IphoneService.ticket()
-            val phone=IphoneService.requestedApp()=="phone"
-            if(IphoneService.pending().isNotEmpty())chooseAccess(phone,null) { allowed->IphoneService.approve(ticket,allowed);render() }
+            val app=IphoneService.requestedApp()
+            if(IphoneService.pending().isNotEmpty())chooseAccess(app,null) { allowed->IphoneService.approve(ticket,allowed);render() }
         }
         action("管理已授权安装", "调整单个安装可访问的设备、功能或撤销权限") {
             val installs=PrivateStore(ctx).use { it.installations() }
-            AlertDialog.Builder(ctx).setTitle("选择安装实例").setItems(installs.map { (if(it.app=="phone") "互联电话" else "互联信息")+" · "+it.name+" · "+it.installation.takeLast(4) }.toTypedArray()) { _,i->
+            AlertDialog.Builder(ctx).setTitle("选择安装实例").setItems(installs.map { (when(it.app){"phone"->"互联电话";"esim"->"互联 eSIM";else->"互联信息"})+" · "+it.name+" · "+it.installation.takeLast(4) }.toTypedArray()) { _,i->
                 val item=installs[i]
                 AlertDialog.Builder(ctx).setTitle(item.name).setItems(arrayOf("更改权限","撤销授权")) { _,choice->
-                    if(choice==0)chooseAccess(item.app=="phone",item.grants.split(',').toSet()) { allowed->
+                    if(choice==0)chooseAccess(item.app,item.grants.split(',').toSet()) { allowed->
                         PrivateStore(ctx).use{it.updateGrants(item.installation,allowed)};render()
                     } else AlertDialog.Builder(ctx).setMessage("撤销此安装的访问与通知？")
                         .setPositiveButton("撤销"){_,_->PrivateStore(ctx).use { it.revokeInstallation(item.installation) };render()}
@@ -67,6 +67,18 @@ class IphoneSettingsFragment : me.capcom.smsgateway.ui.settings.BasePreferenceFr
                 }.show()
             }.show()
         }
+        val esim=me.capcom.smsgateway.modules.esim.EsimManager.get(ctx)
+        action("eSIM 远程管理", "授权卡槽： "+(when(esim.configuredMode()){1->"卡槽 1";2->"卡槽 2";3->"卡槽 1 和 2";else->"未启用"})) {
+            val choices=arrayOf("关闭远程管理","卡槽 1","卡槽 2","两个卡槽")
+            AlertDialog.Builder(ctx).setTitle("选择允许远程管理的卡槽")
+                .setSingleChoiceItems(choices,esim.configuredMode()) { dialog, which ->
+                    dialog.dismiss()
+                    AlertDialog.Builder(ctx).setMessage(if(which==0)"关闭远程 eSIM 操作？" else "允许通过独立配对的 eSIM 网页管理${if(which==3) "两个卡槽" else "卡槽 $which"}中的 eSIM 配置？切换可能影响当前号码和网络。")
+                        .setPositiveButton("确认"){_,_->runCatching { esim.configure(which) }.onFailure { Toast.makeText(ctx,it.message,Toast.LENGTH_LONG).show() };render()}
+                        .setNegativeButton("取消",null).show()
+                }.setNegativeButton("取消",null).show()
+        }
+        action("互联 eSIM 安装地址", "https://"+ctx.getSharedPreferences("iphone",0).getString("host","sms.example.com")+":8443/esim/") {}
         action("通讯录与通话记录权限") { startActivity(Intent(ctx,me.capcom.smsgateway.modules.directory.DirectoryAccessActivity::class.java)) }
         action("SIP 服务 · Groundwire") { startActivity(Intent(ctx,me.capcom.smsgateway.modules.voice.VoiceSetupActivity::class.java)) }
         action("互联电话安装地址", "在 Safari 打开同一 HTTPS 域名的 8444 端口 /phone/，从分享菜单添加到主屏幕。"+PhoneServer.status) {}
@@ -80,7 +92,15 @@ class IphoneSettingsFragment : me.capcom.smsgateway.ui.settings.BasePreferenceFr
         action("MIUI 14 设置指引", "开启自启动，电池策略设为无限制，在最近任务中锁定应用。路由器仅放行 IPv6 TCP 8443；不要放行原网关管理端口。公网连通性必须从其他 IPv6 网络实测。现有 DDNS 保持不变。") {}
         action("当前版本限制", "Cloudflare DNS-01、续期与 Web Push 需真机验证。推送不含短信正文。不要将此构建当成已完成全部验收的正式版。") {}
     }
-    private fun chooseAccess(phone:Boolean,previous:Set<String>?,save:(Set<String>)->Unit) {
+    private fun chooseAccess(app:String,previous:Set<String>?,save:(Set<String>)->Unit) {
+        if(app=="esim") {
+            AlertDialog.Builder(requireContext()).setTitle("互联 eSIM 授权")
+                .setMessage("允许此 iPhone 查看和切换主设备上指定卡槽的 eSIM？")
+                .setPositiveButton("允许"){_,_->save(setOf("esim.manage","device:server"))}
+                .setNegativeButton("取消",null).show()
+            return
+        }
+        val phone=app=="phone"
         val nodes=PeerHub.get(requireContext()).devices()
         val features=if(phone) listOf("contacts.read","contacts.write","calls.read","calls.dial") else listOf("sms.read","sms.send","contacts.read")
         val keys=features+nodes.map { "device:"+it["deviceId"].toString() }

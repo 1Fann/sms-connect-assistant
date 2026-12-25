@@ -25,6 +25,7 @@
 - [设备与线路](docs/MULTI_PHONE.md)
 - [联系人与通话记录](docs/COMMLINK-DIRECTORY.md)
 - [语音配置](docs/VOICE.zh-CN.md)
+- [互联 eSIM](docs/ESIM.md)
 - [安全说明](SECURITY.md)
 
 ## 许可证

@@ -59,33 +59,30 @@ class PeerSetupActivity : Activity() {
                 }
             }
             val lines=hub.allLines()
-            lines.forEach { line->
+            lines.forEach { line ->
                 val id=line["lineId"] as String
-                val label=line["name"].toString()+(if(line["isDefault"]==true)" · 默认" else "")
-                button("管理线路："+label){
-                    val enable=if(line["enabled"]==true)"停用" else "启用"
-                    val makeDefault=if(line["isDefault"]==true)"取消默认" else "设为默认"
-                    val absent=lines.filter { it["present"]==false && it["lineId"]!=id }
-                    val actions=mutableListOf(makeDefault,"移到首位",enable)
-                    val policyOption=if(line["present"]==true)actions.size else -1
-                    if(policyOption>=0)actions.add(if(line["followSlot"]==true)"关闭按卡槽自动接管" else "按卡槽自动接管")
-                    if(line["present"]==true && line["deviceOnline"]==true && absent.isNotEmpty())actions.add("这是原有 SIM，关联旧线路")
-                    AlertDialog.Builder(this).setTitle(label).setItems(actions.toTypedArray()){_,which->
-                        if(which<3) {
-                            hub.configureLine(id,listOf(if(line["isDefault"]==true)"no-default" else "default","first",if(line["enabled"]==true)"disable" else "enable")[which])
-                            recreate()
-                        } else if(which==policyOption) {
-                            if(line["followSlot"]==true){hub.configureLine(id,"confirm-sim");recreate()}
-                            else AlertDialog.Builder(this).setMessage("开启后，这个卡槽换入的新 SIM 会自动用于短信和拨号。已排队短信仍绑定原 SIM。")
+                val label=line["name"].toString()+
+                    (if(line["present"]==true)"" else " · 未插卡")+
+                    (if(line["isDefault"]==true)" · 默认" else "")
+                button("管理线路："+label) {
+                    val enabled=line["enabled"]==true
+                    val isDefault=line["isDefault"]==true
+                    val followsSlot=line["followSlot"]==true
+                    val actions=listOf(
+                        if(isDefault)"取消默认" else "设为默认",
+                        "移到首位",
+                        if(enabled)"停用" else "启用",
+                        if(followsSlot)"关闭按卡槽自动接管" else "按卡槽自动接管"
+                    )
+                    AlertDialog.Builder(this).setTitle(label).setItems(actions.toTypedArray()) { _, which ->
+                        if(which==3 && !followsSlot) {
+                            AlertDialog.Builder(this).setMessage("开启后，这个卡槽换入的新 SIM 会自动用于短信和拨号。已排队短信仍绑定原 SIM。")
                                 .setPositiveButton("开启自动接管"){_,_->hub.configureLine(id,"follow-slot");recreate()}
                                 .setNegativeButton("取消",null).show()
                         } else {
-                            AlertDialog.Builder(this).setTitle("选择已经移出的原线路").setItems(absent.map{it["name"].toString()}.toTypedArray()){_,pos->
-                                val old=absent[pos]
-                                AlertDialog.Builder(this).setMessage("确认 "+old["name"]+" 的原 SIM 已移到 "+label+"？之后使用原线路身份拨号或发送会使用新位置。")
-                                    .setPositiveButton("已核实，关联"){_,_-> runCatching { hub.moveIdentity(old["lineId"] as String,id) }.onFailure{Toast.makeText(this,"线路已变化，请刷新后重试",Toast.LENGTH_LONG).show()};recreate() }
-                                    .setNegativeButton("取消",null).show()
-                            }.show()
+                            val action=listOf(if(isDefault)"no-default" else "default","first",if(enabled)"disable" else "enable","confirm-sim")[which]
+                            hub.configureLine(id,action)
+                            recreate()
                         }
                     }.show()
                 }

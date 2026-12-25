@@ -66,6 +66,12 @@ class DirectoryService internal constructor(private val ctx: Context, internal v
                     if(previous==0L && record.optBoolean("notifyMissed") && record.optString("type")=="missed"
                         && record.optLong("date") in (now-3600000L)..now)
                         db.execSQL("INSERT OR IGNORE INTO missed_alerts VALUES(?,?)",arrayOf(device,raw+":"+record.getLong("date")))
+                    val priorCall=db.scalar("SELECT payload FROM calls WHERE device=? AND raw=? AND date=?",
+                        device,raw,record.getLong("date").toString())?.let(::JSONObject)
+                    if(priorCall!=null && priorCall.optString("accountId")==record.optString("accountId")) {
+                        val originalSlot=priorCall.opt("slot") as? Number
+                        if(originalSlot!=null)record.put("slot",originalSlot)
+                    }
                     db.execSQL("INSERT OR REPLACE INTO calls VALUES(?,?,?,?)",arrayOf(device,raw,record.getLong("date"),record.toString()))
                 }
                 db.execSQL("INSERT OR REPLACE INTO seen VALUES(?,?,?,?)",arrayOf(device,kind,raw,seq))

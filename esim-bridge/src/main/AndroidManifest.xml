@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.MODIFY_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PRIVILEGED_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <queries>
+        <package android:name="me.capcom.smsgateway.iphone" />
+        <package android:name="ee.nekoko.nlpa.flavor1" />
+    </queries>
+    <application android:label="CommLink eSIM Bridge" android:allowBackup="false">
+        <provider android:name=".RestrictedBridgeProvider"
+            android:authorities="ee.nekoko.nbridge.provider"
+            android:exported="true" />
+    </application>
+</manifest>
+

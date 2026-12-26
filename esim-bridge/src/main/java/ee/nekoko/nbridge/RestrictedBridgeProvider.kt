@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.telephony.IccOpenLogicalChannelResponse
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
@@ -23,8 +24,11 @@ class RestrictedBridgeProvider : ContentProvider() {
     private lateinit var subscriptions: SubscriptionManager
     private lateinit var telephony: TelephonyManager
     private enum class Caller { COMMLINK, NEKOKO, DIAGNOSTIC }
-    private data class Session(val caller: Caller, val logicalSlot: Int, val subscription: Int, val manager: TelephonyManager, val channel: Int, val provisioning: Boolean)
+    private data class Session(val caller: Caller, val slotId: String, val logicalSlot: Int, val subscription: Int, val manager: TelephonyManager, val channel: Int, val provisioning: Boolean)
+    private data class SwitchRecovery(val logicalSlot: Int, val startedAt: Long)
+    private val gate = java.lang.Object()
     private val sessions = mutableMapOf<String, Session>()
+    private val recovering = mutableMapOf<String, SwitchRecovery>()
 
     override fun onCreate(): Boolean {
         val app = requireNotNull(context)
@@ -33,9 +37,17 @@ class RestrictedBridgeProvider : ContentProvider() {
         telephony = app.getSystemService(TelephonyManager::class.java)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                synchronized(this@RestrictedBridgeProvider) {
-                    // A SIM refresh invalidates previous channel handles.
-                    sessions.keys.toList().forEach { runCatching { close(it) } }
+                synchronized(gate) {
+                    // State broadcasts also arrive for the other slot and when
+                    // a SIM becomes ready. Only invalidate affected sessions.
+                    val invalid = sessions.filterValues { session ->
+                        runCatching {
+                            val sub = subscriptions.getActiveSubscriptionInfoForSimSlotIndex(session.logicalSlot)
+                            sub?.subscriptionId != session.subscription ||
+                                telephony.getSimState(session.logicalSlot) in unavailableStates
+                        }.getOrDefault(false)
+                    }
+                    invalid.keys.forEach { runCatching { close(it) } }
                 }
             }
         }
@@ -61,6 +73,51 @@ class RestrictedBridgeProvider : ContentProvider() {
 
     @Suppress("DEPRECATION")
     private fun connect(slotId: String, requested: List<String>, caller: Caller, provisioning: Boolean): LogicalOpenResult {
+        // 9eSIM opens a verification channel immediately after REFRESH. On
+        // this modem SELECT can succeed before GetProfilesInfo is usable.
+        // Wait before exposing a channel handle to the client.
+        if (caller == Caller.NEKOKO) {
+            val recovery = recovering[slotId]?.takeIf {
+                SystemClock.elapsedRealtime() - it.startedAt < 45_000L
+            }
+            if (recovery == null) recovering.remove(slotId)
+            if (recovery != null) {
+                val deadline = recovery.startedAt + 45_000L
+                var stableSub: Int? = null
+                var stableSince = 0L
+                while (SystemClock.elapsedRealtime() < deadline && recovering[slotId] == recovery) {
+                    val now = SystemClock.elapsedRealtime()
+                    val sub = subscriptions.getActiveSubscriptionInfoForSimSlotIndex(recovery.logicalSlot)?.subscriptionId
+                    val ready = sub != null && telephony.getSimState(recovery.logicalSlot) == TelephonyManager.SIM_STATE_READY
+                    if (!ready || sub != stableSub) {
+                        stableSub = if (ready) sub else null
+                        stableSince = now
+                    }
+                    if (ready && now - recovery.startedAt >= 15_000L && now - stableSince >= 3_000L) {
+                        val opened = runCatching { open(slotId, requested, caller, provisioning) }.getOrNull()
+                        if (opened != null) {
+                            val usable = runCatching { probeProfiles(opened.connectionId, caller) }.getOrDefault(false)
+                            if (usable) {
+                                recovering.remove(slotId)
+                                return opened
+                            }
+                            runCatching { close(opened.connectionId) }
+                        }
+                    }
+                    // Release the provider lock while the modem settles.
+                    gate.wait(1_000L)
+                }
+                if (recovering[slotId] == recovery) {
+                    recovering.remove(slotId)
+                    error("SIM is still reloading; reopen the reader")
+                }
+            }
+        }
+        return open(slotId, requested, caller, provisioning)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun open(slotId: String, requested: List<String>, caller: Caller, provisioning: Boolean): LogicalOpenResult {
         val slot = bridge.listSlots().single { it.id == slotId && it.present }
         val logical = requireNotNull(slot.logicalSlotIndex)
         val sub = requireNotNull(subscriptions.getActiveSubscriptionInfoForSimSlotIndex(logical)) { "No active subscription in this slot" }
@@ -76,7 +133,7 @@ class RestrictedBridgeProvider : ContentProvider() {
             catch (e: Exception) { reason = e.message ?: e.javaClass.simpleName; continue }
             if (response.status == IccOpenLogicalChannelResponse.STATUS_NO_ERROR) {
                 val id = "sub:${UUID.randomUUID()}"
-                sessions[id] = Session(caller, logical, sub.subscriptionId, manager, response.channel, provisioning)
+                sessions[id] = Session(caller, slotId, logical, sub.subscriptionId, manager, response.channel, provisioning)
                 return LogicalOpenResult(id, aid.uppercase(), response.selectResponse?.toHex(), response.channel)
             }
             reason = "Subscription channel status ${response.status}"
@@ -98,10 +155,27 @@ class RestrictedBridgeProvider : ContentProvider() {
         check(session.caller == caller)
         check(subscriptions.getActiveSubscriptionInfoForSimSlotIndex(session.logicalSlot)?.subscriptionId == session.subscription) { "Subscription changed" }
         val command = parseApdu(apdu)
+        // Track only complete enable/disable commands. Never automatically
+        // resend a management write, even if its response was lost.
+        if (caller == Caller.NEKOKO && isProfileSwitch(command)) {
+            recovering[session.slotId] = SwitchRecovery(session.logicalSlot, SystemClock.elapsedRealtime())
+        }
         return requireNotNull(session.manager.iccTransmitApduLogicalChannel(session.channel, command.cla, command.ins, command.p1, command.p2, command.p3, command.data))
     }
 
-    @Synchronized
+    private fun probeProfiles(id: String, caller: Caller): Boolean {
+        // Only a real read can prove the card is ready. Drain GET RESPONSE
+        // fragments before handing the same fresh channel to the app.
+        var response = transmit(id, "80E291000CBF2D095C075A9F7090919295", caller)
+        repeat(32) {
+            val sw = response.takeLast(4).uppercase()
+            if (sw == "9000") return true
+            if (!sw.startsWith("61") || sw.length != 4) return false
+            response = transmit(id, "80C00000" + sw.takeLast(2), caller)
+        }
+        return false
+    }
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val caller = verifyCaller()
         val diagnostic = caller == Caller.DIAGNOSTIC
@@ -110,7 +184,7 @@ class RestrictedBridgeProvider : ContentProvider() {
             val input = extras ?: Bundle.EMPTY
             fun value(key: String) = requireNotNull(input.getString(key)).let { if (diagnostic) Uri.decode(it) else it }
             val result = Bundle().apply { putBoolean("ok", true) }
-            when (method) {
+            synchronized(gate) { when (method) {
                 "listSlots" -> result.putParcelableArrayList("slots", ArrayList(bridge.listSlots().map { it.toBundle() }))
                 "capabilities" -> {
                     check(caller == Caller.COMMLINK)
@@ -160,7 +234,7 @@ class RestrictedBridgeProvider : ContentProvider() {
                     if (sessions[id]?.caller == caller) close(id)
                 }
                 else -> error("Unsupported operation")
-            }
+            } }
             return result
         } catch (e: Exception) {
             return Bundle().apply {
@@ -183,6 +257,11 @@ class RestrictedBridgeProvider : ContentProvider() {
         private const val CLIENT = "me.capcom.smsgateway.iphone"
         private const val NEKOKO = "ee.nekoko.nlpa.flavor1"
         private const val NEKOKO_CERT = "6966004ad0161165335f9204f8f5a52df49fe068c9545c0c589c23221af8d3a4"
+        private val unavailableStates = setOf(TelephonyManager.SIM_STATE_ABSENT, TelephonyManager.SIM_STATE_NOT_READY,
+            TelephonyManager.SIM_STATE_CARD_IO_ERROR, TelephonyManager.SIM_STATE_PERM_DISABLED)
+        internal fun isProfileSwitch(command: ParsedApdu): Boolean =
+            command.ins == 0xE2 && command.p1 == 0x91 && command.p2 == 0 &&
+                command.data?.matches(Regex("(?i)BF3[12]11A00C5A0A[0-9A-F]{20}8101[0-9A-F]{2}")) == true
         // Documented ISD-R identifiers in the NekokoLPA project, tried in order.
         private val AIDS = listOf("A0000005591010FFFFFFFF8900000100", "A0000005591010FFFFFFFF8900050500", "A0000005591010000000008900000300", "A0000005591010FFFFFFFF8900000177")
         private val READ_COMMANDS = setOf("80E2910006BF3E035C015A", "80E291000CBF2D095C075A9F7090919295")

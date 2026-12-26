@@ -25,6 +25,19 @@ class EsimProvisioningTest {
         assertThrows(IllegalArgumentException::class.java) { EsimProvisioning.packageSegments(Es10.bytes("BF3600")) }
     }
 
+    @Test fun notificationAcknowledgementStaysBoundToProfileAndOperation() {
+        val target = Es10.bytes("981032547698103254FF")
+        val other = Es10.bytes("981032547698103255FF")
+        fun item(seq: Int, iccid: ByteArray, mask: Int) = Es10.tlv(0xBF2F,
+            Es10.tlv(0x80, byteArrayOf(seq.toByte())) +
+                Es10.tlv(0x81, byteArrayOf(0, mask.toByte())) + Es10.tlv(0x5A, iccid))
+        val listed = Es10.tlv(0xBF28, Es10.tlv(0xA0,
+            item(1, target, 0x80) + item(2, other, 0x80) + item(3, target, 0x10)))
+
+        assertEquals(listOf("01"), EsimProvisioning.notificationSequences(listed, target, 0x80).map(Es10::hex))
+        assertEquals(listOf("03"), EsimProvisioning.notificationSequences(listed, target, 0x10).map(Es10::hex))
+    }
+
     @Test fun acceptsOnlyStructuredCarrierActivationCodes() {
         val input = ActivationCode.parse("LPA:1\$Smdp.Example.com\$TEST-ORDER\$1.2.3\$1", "1234")
         assertEquals("smdp.example.com", input.host)

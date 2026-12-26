@@ -11,8 +11,8 @@ android {
         applicationId 'ee.nekoko.nbridge'
         minSdk 28
         targetSdk 33
-        versionCode 3
-        versionName '1.2-commlink'
+        versionCode 5
+        versionName '1.4-commlink'
     }
     signingConfigs {
         release {

@@ -437,10 +437,7 @@ internal class EsimManager(private val context: Context) {
                 clearCardChange()
                 val notified = if (iccid == null || !authorized()) false else runCatching {
                     val provision = EsimProvisioning(reader, SmdpClient(context))
-                    reader.session(slot, provisioning = true) { channel ->
-                        check(Es10.readEid(reader.read(channel, Es10.eid)) == actual.eid)
-                        provision.notify(channel, iccid, notification)
-                    }
+                    provision.notify(slot, actual.eid, iccid, notification, authorized)
                 }.getOrDefault(false)
                 val message = if (notified) success else "$success。运营商回执待处理"
                 finish(State("ready", message, actual.view(slot), slot))

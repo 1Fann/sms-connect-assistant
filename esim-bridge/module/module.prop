@@ -1,6 +1,6 @@
 id=commlink_esim_bridge
 name=CommLink eSIM Bridge
-version=1.2
-versionCode=3
+version=1.4
+versionCode=5
 author=CommLink (TMAPI from NekokoLPA2)
 description=Private signed Telephony bridge for CommLink eSIM profile management.

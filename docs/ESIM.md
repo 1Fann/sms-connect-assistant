@@ -2,7 +2,7 @@
 
 ## 中文
 
-1. 安装或覆盖升级通讯互联 APK。使用 eSIM 的 Root 安卓手机还需要安装同一 Release 的 `CommLink-eSIM-Bridge-1.2-magisk.zip`，通过 Magisk 安装并重启。
+1. 安装或覆盖升级通讯互联 APK。使用 eSIM 的 Root 安卓手机还需要安装同一 Release 的 `CommLink-eSIM-Bridge-1.4-magisk.zip`，通过 Magisk 安装并重启。
 2. 在通讯互联打开「设置 → HTTPS、设备配对、IPv6 诊断 → eSIM 远程管理」，选择授权卡槽。
 3. 在 iPhone Safari 打开已配置的短信 HTTPS 地址，在末尾加上 `/esim/`。从分享菜单添加到主屏幕，打开图标并按网页提示在安卓确认配对。
 4. 在网页选择卡槽后读取。添加新配置可粘贴运营商激活码或从相册读取 QR 码。仅当运营商要求时输入确认码。
@@ -12,7 +12,7 @@
 
 ## English
 
-1. Install or upgrade the CommLink APK. On the rooted Android phone that hosts the eSIM, install `CommLink-eSIM-Bridge-1.2-magisk.zip` from the same release using Magisk and reboot.
+1. Install or upgrade the CommLink APK. On the rooted Android phone that hosts the eSIM, install `CommLink-eSIM-Bridge-1.4-magisk.zip` from the same release using Magisk and reboot.
 2. In CommLink's HTTPS and device-pairing settings, open remote eSIM management and authorize the intended slots.
 3. Open the configured SMS HTTPS address with `/esim/` appended in iPhone Safari. Add it to the Home Screen, open it, and confirm pairing on Android.
 4. Select a slot to read its profiles. To add a profile, paste the carrier activation code or select a QR image. Enter the confirmation code when required by the carrier.

@@ -11,15 +11,22 @@ import android.net.LinkProperties
 import java.net.Inet6Address
 import me.capcom.smsgateway.modules.directory.PeerDirectoryAgent
 import com.google.gson.Gson
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.selects.select
 import me.capcom.smsgateway.helpers.SubscriptionsHelper
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -83,13 +90,46 @@ class PeerClient(private val ctx: Context) {
         client.connectionPool.evictAll()
     }
     private class Denied : IOException("接入未获授权")
-    private fun request(host:String,path:String,token:String,obj:JSONObject):JSONObject {
+    private fun newCall(host:String,path:String,token:String,obj:JSONObject):Call {
         require(host.matches(Regex("[A-Za-z0-9.-]+")))
         val origin="https://"+host+":8443"
         val req=Request.Builder().url(origin+"/peer/"+path).header("Origin",origin)
             .header("Authorization","Bearer "+token)
             .post(obj.toString().toRequestBody("application/json".toMediaType())).build()
-        return client.newCall(req).execute().use { if(it.code==403)throw Denied();if(!it.isSuccessful)throw IOException("HTTP "+it.code);JSONObject(it.body!!.string()) }
+        return client.newCall(req)
+    }
+    private fun parse(response: Response): JSONObject = response.use {
+        if (it.code==403) throw Denied()
+        if (!it.isSuccessful) throw IOException("HTTP "+it.code)
+        JSONObject(it.body!!.string())
+    }
+    private fun request(host:String,path:String,token:String,obj:JSONObject):JSONObject =
+        parse(newCall(host,path,token,obj).execute())
+
+    private suspend fun syncWhenIdle(host: String, token: String, payload: JSONObject): JSONObject? = coroutineScope {
+        // Only race requests carrying no pending work. Local changes can trigger
+        // an immediate new sync without discarding acknowledgements or data.
+        val update = async { monitor.awaitWork(16_000) }
+        val reply = async {
+            suspendCancellableCoroutine { continuation ->
+                val call = newCall(host, "sync", token, payload.put("idleWait", true))
+                continuation.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) = continuation.resumeWith(Result.failure(e))
+                    override fun onResponse(call: Call, response: Response) =
+                        continuation.resumeWith(runCatching { parse(response) })
+                })
+            }
+        }
+        try {
+            select<JSONObject?> {
+                reply.onAwait { it }
+                update.onAwait { null }
+            }
+        } finally {
+            update.cancel()
+            reply.cancel()
+        }
     }
     fun join(host:String,code:String) {
         check(!ctx.getSharedPreferences("iphone",0).getBoolean("enabled",false))
@@ -138,6 +178,7 @@ class PeerClient(private val ctx: Context) {
             retry.beginAttempt()
             lastProgress=android.os.SystemClock.elapsedRealtime()
             var catchingUp=false
+            var waitedAtServer=false
             try{
                 val secret=checkNotNull(vault.get("peer-token")).toString(Charsets.UTF_8)
                 val cursor=prefs.getLong("cursor",0)
@@ -156,9 +197,15 @@ class PeerClient(private val ctx: Context) {
                 }
                 val directory=PeerDirectoryAgent(ctx,PrivateStore.hash(secret))
                 runCatching { payload.put("directory",directory.prepare()) }
+                val directoryWork = payload.optJSONObject("directory")?.let {
+                    (it.optJSONArray("events")?.length() ?: 0) > 0 || (it.optJSONArray("results")?.length() ?: 0) > 0
+                } == true
                 currentCoroutineContext().ensureActive()
                 if(!prefs.getBoolean("enabled",false))return
-                val res=request(prefs.getString("host","")!!,"sync",secret,payload)
+                val host=prefs.getString("host","")!!
+                val idle=quietCycles>=3 && batch.isEmpty() && receipts.isEmpty() && inspect.isEmpty() && !directoryWork
+                val res=if(idle) syncWhenIdle(host,secret,payload) ?: continue else request(host,"sync",secret,payload)
+                waitedAtServer=res.optBoolean("idleWaited")
                 currentCoroutineContext().ensureActive()
                 if(!prefs.getBoolean("enabled",false))return
                 res.optJSONObject("directory")?.let { reply->runCatching { directory.accept(reply) } }
@@ -184,9 +231,6 @@ class PeerClient(private val ctx: Context) {
                     }
                     if(queueScope.isEmpty())store.receipt(id) else journal.clientReceipt(queueScope,id)
                 }
-                val directoryWork = payload.optJSONObject("directory")?.let {
-                    (it.optJSONArray("events")?.length() ?: 0) > 0 || (it.optJSONArray("results")?.length() ?: 0) > 0
-                } == true
                 val active = batch.isNotEmpty() || receipts.isNotEmpty() || inspect.isNotEmpty() ||
                     res.has("job") || directoryWork || res.optJSONObject("directory")?.has("job") == true
                 quietCycles = if (active) 0 else (quietCycles + 1).coerceAtMost(3)
@@ -204,9 +248,8 @@ class PeerClient(private val ctx: Context) {
             when {
                 failures>0 -> retry.waitAfterFailure(failures)
                 catchingUp -> delay(100)
-                // Stay well inside the 15-second server presence window. SMS and directory
-                // changes interrupt the wait, while remote jobs remain bounded by this poll.
-                else -> monitor.awaitWork(if (quietCycles >= 3) 5000 else 2000)
+                // Older masters ignore idleWait and retain the original cadence.
+                !waitedAtServer -> monitor.awaitWork(if (quietCycles >= 3) 5000 else 2000)
             }
         }
     }

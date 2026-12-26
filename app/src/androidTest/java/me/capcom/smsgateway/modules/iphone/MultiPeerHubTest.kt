@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import me.capcom.smsgateway.modules.directory.DirectoryDb
 import me.capcom.smsgateway.modules.directory.DirectoryService
 import org.json.JSONArray
@@ -54,6 +58,41 @@ class MultiPeerHubTest {
         val row=JSONObject().put("id","sms:1").put("address","fixture").put("display","fixture").put("body",body)
             .put("date",1).put("incoming",true).put("read",true).put("sim",1).put("state","received")
         return packet().put("rows",JSONArray().put(row))
+    }
+
+    @Test fun idleSyncWakesForItsOwnSmsAndLegacySyncStillReturnsImmediately() {
+        runBlocking {
+            val first=PrivateStore.token()
+            val second=PrivateStore.token()
+            val firstDevice=enroll(first)
+            val secondDevice=enroll(second)
+            assertFalse(hub.syncWithOptionalWait(first,packet()).has("idleWaited"))
+            hub.sync(second,packet())
+            val firstWait=async(start=CoroutineStart.UNDISPATCHED) {
+                hub.syncWithOptionalWait(first,packet().put("idleWait",true))
+            }
+            val secondWait=async(start=CoroutineStart.UNDISPATCHED) {
+                hub.syncWithOptionalWait(second,packet().put("idleWait",true))
+            }
+            try {
+                assertFalse(firstWait.isCompleted)
+                assertFalse(secondWait.isCompleted)
+                val line=hub.lines().first { it["deviceId"]==firstDevice && it["slot"]==1 }
+                val id=UUID.randomUUID().toString()
+                hub.queue(id,"12345","fixture",line["id"] as Int)
+                val wake=withTimeout(2_000) { firstWait.await() }
+                assertTrue(wake.getBoolean("idleWaited"))
+                assertFalse(wake.has("job"))
+                assertFalse(secondWait.isCompleted)
+                assertEquals(id,hub.syncWithOptionalWait(first,packet()).getJSONObject("job").getString("id"))
+                // The same signal is shared by committed remote contact edits.
+                hub.wakePeer(secondDevice)
+                assertTrue(withTimeout(2_000) { secondWait.await() }.getBoolean("idleWaited"))
+            } finally {
+                firstWait.cancel()
+                secondWait.cancel()
+            }
+        }
     }
 
     @Test fun batchHistoryAliasesMatchSingleRowsAndPreserveRetiredLocalSubscriptions() {

@@ -3,10 +3,8 @@ package me.capcom.smsgateway.modules.localserver
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import io.ktor.http.HttpStatusCode
@@ -56,18 +54,6 @@ class WebService : Service() {
     private val notificationsService: NotificationsService by inject()
     private val healthService: HealthService by inject()
     private val jwtService: JwtService by lazy { JwtService(get(), get(), get(), get()) }
-
-    private val wakeLock: PowerManager.WakeLock by lazy {
-        (getSystemService(Context.POWER_SERVICE) as PowerManager).run {
-            newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, this.javaClass.name)
-        }
-    }
-    private val wifiLock: WifiManager.WifiLock by lazy {
-        (getSystemService(Context.WIFI_SERVICE) as WifiManager).createWifiLock(
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-            this.javaClass.name
-        )
-    }
 
     private val server by lazy {
         embeddedServer(
@@ -194,9 +180,9 @@ class WebService : Service() {
     override fun onCreate() {
         super.onCreate()
 
+        // Loopback clients are on the same device. Remote HTTPS owns its own
+        // locks and this listener does not need to keep the CPU or radio awake.
         server.start()
-        wakeLock.acquire()
-        wifiLock.acquire()
 
         status.postValue(true)
     }
@@ -221,8 +207,6 @@ class WebService : Service() {
     }
 
     override fun onDestroy() {
-        wifiLock.release()
-        wakeLock.release()
         thread { server.stop() }
 
         stopForeground(true)

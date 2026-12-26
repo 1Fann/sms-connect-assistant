@@ -100,7 +100,16 @@ class IphoneService : Service() {
                     }
                 }
                 status= "HTTPS 已监听 [::]:8443；公网连通性未验证"
-                while(isActive) { runCatching { hub.flushPush() }; delay(10_000); runCatching { BridgeMonitor.check(this@IphoneService) } }
+                launch {
+                    while (isActive) {
+                        if (runCatching { hub.flushPush() }.getOrDefault(false)) yield()
+                        else hub.awaitPush()
+                    }
+                }
+                while (isActive) {
+                    delay(10_000)
+                    runCatching { BridgeMonitor.check(this@IphoneService) }
+                }
             }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { status = "HTTPS 启动失败：请检查证书、私钥密码和端口"; stopSelf() }
@@ -276,7 +285,7 @@ class IphoneService : Service() {
                         val bearer=call.request.header("Authorization")?.removePrefix("Bearer ").orEmpty()
                         if(!hub.authorized(bearer))return@post call.respond(HttpStatusCode.Forbidden)
                         val data=org.json.JSONObject(call.limitedBody(2*1024*1024))
-                        call.respondText(hub.sync(bearer,data).toString(),ContentType.Application.Json)
+                        call.respondText(hub.syncWithOptionalWait(bearer,data).toString(),ContentType.Application.Json)
                     }
                     get("/healthz") { call.respond(mapOf("service" to "sms-bridge", "ok" to true)) }
                     post("/api/pair") {

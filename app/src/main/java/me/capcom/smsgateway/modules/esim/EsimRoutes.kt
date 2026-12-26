@@ -1,6 +1,8 @@
 package me.capcom.smsgateway.modules.esim
 
 import android.content.Context
+import com.google.gson.JsonParser
+import me.capcom.smsgateway.modules.iphone.limitedBody
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.*
 import io.ktor.server.request.*
@@ -33,6 +35,7 @@ internal fun Route.esimRoutes(context: Context, store: PrivateStore, pairingLimi
         return { runCatching { store.install(token, "esim")?.let { it.allows("esim.manage") && it.allows("device:server") } == true }.getOrDefault(false) }
     }
     val hexId = Regex("[a-f0-9]{64}")
+    data class MetadataEdit(val slot: Int, val card: String, val revision: String, val profile: String, val edit: (String) -> String)
     data class Selection(val payload: Map<String, String>, val card: String, val revision: String, val profile: String)
     suspend fun selection(call: ApplicationCall): Selection {
         val payload = call.json()
@@ -98,9 +101,51 @@ internal fun Route.esimRoutes(context: Context, store: PrivateStore, pairingLimi
         post("number") {
             if (!actionLimit.allow()) return@post call.respond(HttpStatusCode.TooManyRequests)
             val (payload, card, revision, profile) = selection(call)
+            val number = when (payload["mode"]) {
+                "system" -> null
+                null -> requireNotNull(payload["number"])
+                else -> throw IllegalArgumentException("未知号码操作")
+            }
             try {
-                val slot = manager.setNumber(parseSlot(payload["slot"]), card, revision, profile, payload["number"].orEmpty())
+                val slot = manager.setNumber(parseSlot(payload["slot"]), card, revision, profile, number)
                 call.respond(manager.status(slot))
+            } catch (e: IllegalStateException) {
+                call.respond(HttpStatusCode.Conflict, mapOf("error" to (e.message ?: "保存失败")))
+            }
+        }
+        post("metadata") {
+            if (!actionLimit.allow()) return@post call.respond(HttpStatusCode.TooManyRequests)
+            val input = try {
+                val body = JsonParser.parseString(call.limitedBody(4096)).asJsonObject
+                fun text(key: String) = body.get(key)?.asString ?: throw IllegalArgumentException()
+                val slot = requireNotNull(parseSlot(text("slot")))
+                val card = text("card")
+                val revision = text("revision")
+                val profile = text("profile")
+                require(listOf(card, revision, profile).all { it.matches(hexId) })
+                val edit: (String) -> String = when (text("kind")) {
+                    "name" -> {
+                        val name = text("name")
+                        EsimNickname.rename("", name).let { { raw: String -> EsimNickname.rename(raw, name) } }
+                    }
+                    "tags" -> {
+                        val labels = body.getAsJsonArray("labels").map { it.asString }
+                        val dates = body.getAsJsonArray("dates").map {
+                            val date = it.asJsonObject
+                            EsimNickname.DateTag(date.get("date").asString, date.get("note")?.asString)
+                        }
+                        EsimNickname.retag("", labels, dates).let { { raw: String -> EsimNickname.retag(raw, labels, dates) } }
+                    }
+                    else -> throw IllegalArgumentException()
+                }
+                MetadataEdit(slot, card, revision, profile, edit)
+            } catch (e: Exception) {
+                val message = (e as? IllegalArgumentException)?.message?.takeIf { it.any { ch -> ch in '一'..'龥' } }
+                return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to (message ?: "名称或标签格式无效")))
+            }
+            try {
+                val slot = manager.updateNickname(input.slot, input.card, input.revision, input.profile, input.edit, authorization(call))
+                call.respond(HttpStatusCode.Accepted, manager.status(slot))
             } catch (e: IllegalStateException) {
                 call.respond(HttpStatusCode.Conflict, mapOf("error" to (e.message ?: "保存失败")))
             }

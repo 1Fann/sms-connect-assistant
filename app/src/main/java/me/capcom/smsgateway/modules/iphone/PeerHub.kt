@@ -6,9 +6,13 @@ import me.capcom.smsgateway.modules.directory.DirectoryService
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.google.gson.Gson
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** One database owns each peer credential, its histories, notifications, SIMs and jobs. */
 class PeerHub internal constructor(val ctx: Context, databaseName:String="paired-phone.db",
@@ -16,6 +20,8 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
     private val directory:()->DirectoryService={DirectoryService.get(ctx)}
 ): SQLiteOpenHelper(ctx,databaseName,null,4) {
     private val gson=Gson()
+    private val peerWaits = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val pushReady = Channel<Unit>(Channel.CONFLATED)
     val paired get()=devices().any { it["id"]!="server" }
 
     override fun onCreate(db:SQLiteDatabase) {
@@ -139,6 +145,7 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         } finally {db.endTransaction()}
         registry.offline(id)
         directory().revoke(id)
+        wakePeer(id)
     }
 
     @Synchronized fun devices()=registry.devices(readableDatabase)
@@ -313,7 +320,32 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         val row=SmsRow(id,address,address,null,body,System.currentTimeMillis(),false,true,sim,"accepted",sourceSubscription=line["subscriptionId"] as Int,lineLabel=line["name"] as String)
         writableDatabase.execSQL("INSERT INTO sends(id,row,sub,phase,device,slot,address) VALUES(?,?,?,'queued',?,?,?)",
             arrayOf(id,gson.toJson(row),line["subscriptionId"],line["deviceId"],line["slot"],address))
+        wakePeer(line["deviceId"] as String)
         return row
+    }
+
+    internal fun wakePeer(device: String) {
+        peerWaits[device]?.complete(Unit)
+    }
+
+    internal suspend fun syncWithOptionalWait(token: String, packet: JSONObject): JSONObject {
+        if (!packet.optBoolean("idleWait") || packet.optInt("protocol") < 3) return sync(token, packet)
+        val device = deviceForToken(token) ?: throw SecurityException("设备授权已撤销")
+        val wake = CompletableDeferred<Unit>()
+        // Register before checking the queues, so a committed job cannot be missed
+        // between producing the sync response and suspending the request.
+        peerWaits.put(device, wake)?.complete(Unit)
+        try {
+            val reply = sync(token, packet)
+            if (reply.has("job") || reply.optJSONObject("directory")?.has("job") == true ||
+                (reply.optJSONArray("inspect")?.length() ?: 0) > 0) return reply
+            // Stay below the 15-second presence threshold and the client's HTTP deadline.
+            withTimeoutOrNull(10_000) { wake.await() }
+            if (deviceForToken(token) != device) throw SecurityException("设备授权已撤销")
+            return reply.put("idleWaited", true)
+        } finally {
+            peerWaits.remove(device, wake)
+        }
     }
     private fun finish(owner:String,id:String,state:String) {
         val old=rows("SELECT row FROM sends WHERE device=? AND id=?",arrayOf(owner,id)).firstOrNull()?:return
@@ -345,6 +377,7 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         val device=deviceForToken(token) ?: throw SecurityException("设备授权已撤销")
         val now = System.currentTimeMillis()
         val reply = syncSms(device, b, now)
+        if (b.getJSONArray("rows").length() > 0) pushReady.trySend(Unit)
         registry.seen(device, now)
         if(b.optInt("protocol")>=3) b.optJSONObject("directory")?.let { packet->
             runCatching { directory().sync(device,packet) }.onSuccess { reply.put("directory",it) }
@@ -415,7 +448,9 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
                     }
                 }
             }
-            val inspect=rows("SELECT row FROM sends WHERE phase IN ('handed','offered','sent') AND device=? ORDER BY checked,rowid LIMIT 100",arrayOf(device)).map{it.id}
+            val inspect=db.rawQuery("SELECT id FROM sends WHERE phase IN ('handed','offered','sent') AND device=? ORDER BY checked,rowid LIMIT 100",arrayOf(device)).use { cursor ->
+                buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
             inspect.forEach {db.execSQL("UPDATE sends SET checked=? WHERE device=? AND id=?",arrayOf(now,device,it))}
             response.put("inspect",JSONArray(inspect))
             val directory = b.optJSONObject("directory")
@@ -438,7 +473,13 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
         }finally{db.endTransaction()}
     }
 
-    fun flushPush() {
+    suspend fun awaitPush() {
+        // The database survives service restarts. Retain a bounded retry for
+        // failed enqueue attempts and drain immediately on committed peer data.
+        withTimeoutOrNull(60_000) { pushReady.receive() }
+    }
+
+    fun flushPush(): Boolean {
         val pending=readableDatabase.rawQuery("SELECT p.device,p.id,p.address FROM push_events p JOIN devices d ON d.device=p.device WHERE d.revoked=0 ORDER BY p.rowid LIMIT 20",null).use { c->
             buildList { while(c.moveToNext())add(Triple(c.getString(0),c.getString(1),c.getString(2))) }
         }
@@ -449,6 +490,7 @@ class PeerHub internal constructor(val ctx: Context, databaseName:String="paired
             WebPushWorker.enqueuePeer(ctx,address,"peer-"+source+"-"+id,row,device)
             writableDatabase.delete("push_events","device=? AND id=?",arrayOf(device,id))
         }
+        return pending.size == 20
     }
     companion object {
         private val JOB=Regex("[a-fA-F0-9-]{36}")

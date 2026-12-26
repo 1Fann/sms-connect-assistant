@@ -22,7 +22,8 @@ internal class EsimManager(private val context: Context) {
     data class ProfileView(
         val id: String, val name: String, val provider: String, val last4: String,
         val enabled: Boolean, val switchable: Boolean, val iccid: String,
-        val systemNumber: String?, val manualNumber: String?, val systemNumberCurrent: Boolean
+        val systemNumber: String?, val manualNumber: String?, val systemNumberCurrent: Boolean,
+        val labels: List<String>, val dates: List<EsimNickname.DateTag>, val nickname: String
     )
     data class CardView(val card: String, val revision: String, val slot: Int, val profiles: List<ProfileView>)
     data class State(
@@ -32,7 +33,7 @@ internal class EsimManager(private val context: Context) {
     )
     private data class Snapshot(val eid: String, val profiles: List<Es10.Profile>) {
         val card get() = PrivateStore.hash(eid)
-        val revision get() = PrivateStore.hash(eid + profiles.sortedBy { it.iccid }.joinToString("|") { it.iccid + ":" + it.enabled + ":" + it.operational })
+        val revision get() = PrivateStore.hash(eid + profiles.sortedBy { it.iccid }.joinToString("|") { it.iccid + ":" + it.enabled + ":" + it.operational + ":" + PrivateStore.hash(it.rawNickname) })
         fun id(profile: Es10.Profile) = PrivateStore.hash(eid + ":" + profile.iccid)
     }
 
@@ -65,7 +66,12 @@ internal class EsimManager(private val context: Context) {
             pendingSlot() == slot -> State("unknown", "上次 eSIM 操作结果未知，请重新读卡核实")
             else -> State("idle", "请选择读取配置")
         }
-        return state.copy(slot = slot, allowedSlots = allowed, busySlot = busySlot,
+        val visibleCard = state.card?.let { card ->
+            card.copy(profiles = card.profiles.map {
+                if (it.manualNumber == "") it.copy(systemNumber = null, systemNumberCurrent = false) else it
+            })
+        }
+        return state.copy(card = visibleCard, slot = slot, allowedSlots = allowed, busySlot = busySlot,
             provisioning = state.state == "ready" && reader.supportsProvisioning())
     }
 
@@ -120,7 +126,8 @@ internal class EsimManager(private val context: Context) {
             prefs.edit().putString("learned-number-$id", liveNumber).apply()
         }
         ProfileView(id, it.name, it.provider, it.iccid.takeLast(4), it.enabled, it.operational, it.iccid,
-            liveNumber ?: prefs.getString("learned-number-$id", null), prefs.getString("number-$id", null), liveNumber != null)
+            liveNumber ?: prefs.getString("learned-number-$id", null), prefs.getString("number-$id", null),
+            liveNumber != null, it.labels, it.dates, EsimNickname.parse(it.rawNickname).name)
     })
 
     private fun checkConfigured(requestedSlot: Int?): Int {
@@ -177,20 +184,77 @@ internal class EsimManager(private val context: Context) {
         return view
     }
 
-    @Synchronized fun setNumber(requestedSlot: Int?, card: String, revision: String, profile: String, raw: String): Int {
+    @Synchronized fun setNumber(requestedSlot: Int?, card: String, revision: String, profile: String, raw: String?): Int {
         val slot = checkConfigured(requestedSlot)
         val view = checkedView(slot, card, revision, profile)
-        val value = raw.trim()
-        val formatted = if (value.isBlank()) null else {
-            check(value.startsWith("+") && value.length <= 40) { "手机号请以 +国家区号 开头" }
-            phoneFormat(value, "ZZ") ?: error("请填写有效的国际电话号码")
+        val formatted = raw?.trim()?.let { value ->
+            if (value.isEmpty()) "" else {
+                check(value.startsWith("+") && value.length <= 40) { "手机号请以 +国家区号 开头" }
+                phoneFormat(value, "ZZ") ?: error("请填写有效的国际电话号码")
+            }
         }
-        val edit = prefs.edit()
-        if (formatted == null) edit.remove("number-$profile") else edit.putString("number-$profile", formatted)
-        check(edit.commit()) { "保存号码失败" }
+        // An empty override hides the number. Null restores the detected number.
+        check(prefs.edit().putString("number-$profile", formatted).commit()) { "保存号码失败" }
         current = current.copy(card = view.copy(profiles = view.profiles.map {
             if (it.id == profile) it.copy(manualNumber = formatted) else it
         }))
+        return slot
+    }
+
+    @Synchronized fun updateNickname(
+        requestedSlot: Int?, card: String, revision: String, profile: String,
+        transform: (String) -> String, authorized: () -> Boolean
+    ): Int {
+        val slot = checkConfigured(requestedSlot)
+        val view = checkedView(slot, card, revision, profile)
+        check(reader.supportsProvisioning()) { "请更新安卓 eSIM 读卡助手" }
+        check(pendingSlot() == null) { "请先读取上次操作的卡槽，核实结果" }
+        check(authorized()) { "当前授权已失效" }
+        beginCardChange(slot, "editing", "正在保存卡片名称和标签", view)
+        executor.execute {
+            var submitted = false
+            var rejected = false
+            var expected = ""
+            try {
+                val alreadyCurrent = reader.session(slot, provisioning = true) { channel ->
+                    val actual = snapshot(channel)
+                    check(actual.card == card && actual.revision == revision) { "卡片或配置已变化，请重新读取" }
+                    val target = actual.profiles.single { actual.id(it) == profile }
+                    expected = transform(target.rawNickname)
+                    if (target.rawNickname == expected) return@session true
+                    check(authorized() && slot in allowedSlots()) { "当前授权已失效" }
+                    markCardChange(slot)
+                    submitted = true
+                    val response = reader.storeData(channel, Es10.setNickname(target.rawIccid, expected))
+                    if (response.isNotEmpty() && Es10.result(response, 0xBF29) != 0) {
+                        rejected = true
+                        error("eSIM 拒绝保存名称或标签")
+                    }
+                    false
+                }
+                if (alreadyCurrent) {
+                    finish(State("ready", "名称和标签已保存", view, slot))
+                    return@execute
+                }
+            } catch (e: Exception) {
+                if (!submitted || rejected) {
+                    if (submitted) clearCardChange()
+                    finish(State("error", e.message ?: "未能保存名称和标签", view, slot))
+                    return@execute
+                }
+            }
+            // A successful response can be lost while the SIM channel resets. Read it back once per attempt.
+            repeat(3) { attempt ->
+                if (attempt > 0) Thread.sleep(1000L)
+                val actual = runCatching { reader.session(slot) { snapshot(it) } }.getOrNull() ?: return@repeat
+                if (actual.card == card && actual.profiles.any { actual.id(it) == profile && it.rawNickname == expected }) {
+                    clearCardChange()
+                    finish(State("ready", "名称和标签已写入 eSIM", actual.view(slot), slot))
+                    return@execute
+                }
+            }
+            finish(State("unknown", "未能确认保存结果，请重新读取卡内配置", slot = slot))
+        }
         return slot
     }
 

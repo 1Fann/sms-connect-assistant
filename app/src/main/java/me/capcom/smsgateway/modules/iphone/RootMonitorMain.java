@@ -1,6 +1,10 @@
 package me.capcom.smsgateway.modules.iphone;
 
 import android.os.Process;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import org.json.JSONObject;
 import java.io.*;
 import java.net.*;
@@ -109,15 +113,33 @@ public final class RootMonitorMain {
                 int failures=0, missingSamples=0;
                 boolean lastHealthy=false, recovering=false;
                 ProcessIdentity process=null;
+                File stateFile=new File("/data/user/0/"+PACKAGE+"/no_backup/bridge-monitor-state.json");
+                JSONObject state=null;
+                StructStat stateVersion=null;
                 ArrayList<Long> attempts=new ArrayList<>();
                 // Persist repair limits across daemon restart, including clock rollback.
                 File repairs=new File(BASE,"repairs");
                 if(repairs.isFile()) for(String s:read(repairs).trim().split(",")) try { attempts.add(Long.parseLong(s)); } catch(Exception ignored) {}
                 while(new File(BASE,"enabled").isFile()) {
                     try {
-                        File stateFile=new File("/data/user/0/"+PACKAGE+"/no_backup/bridge-monitor-state.json");
-                        if(!stateFile.isFile()) { status("等待首次解锁或应用配置；不自动开启服务"); Thread.sleep(RootMonitorPolicy.waitForState(started,android.os.SystemClock.elapsedRealtime())); continue; }
-                        JSONObject state=new JSONObject(read(stateFile));
+                        StructStat currentVersion;
+                        try {
+                            currentVersion=Os.stat(stateFile.getPath());
+                        } catch(ErrnoException e) {
+                            if(e.errno!=OsConstants.ENOENT)throw e;
+                            state=null;
+                            stateVersion=null;
+                            status("等待首次解锁或应用配置；不自动开启服务");
+                            Thread.sleep(RootMonitorPolicy.waitForState(started,android.os.SystemClock.elapsedRealtime()));
+                            continue;
+                        }
+                        // AtomicFile replaces the inode on write. Keep the process
+                        // liveness check fast without reading JSON every second.
+                        if(stateVersion==null || currentVersion.st_ino!=stateVersion.st_ino ||
+                            currentVersion.st_mtime!=stateVersion.st_mtime || currentVersion.st_size!=stateVersion.st_size) {
+                            state=new JSONObject(read(stateFile));
+                            stateVersion=currentVersion;
+                        }
                         if(!state.optBoolean("enabled") || !state.optBoolean("monitor")) {
                             failures=0; missingSamples=0; last=0; recovering=false;
                             status("服务或自动检测已手动关闭；不会拉起"); Thread.sleep(5000); continue;

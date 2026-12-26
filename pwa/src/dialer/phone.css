@@ -45,3 +45,4 @@
 .contact-add-actions{overflow:hidden;padding:0!important}
 .contact-add-actions .poster-row{margin:0;background:none;border-radius:0;box-shadow:none}
 .contact-add-actions .poster-row+.poster-row{border-top:.5px solid #fff2}
+html,body{-webkit-text-size-adjust:100%;touch-action:pan-x pan-y}

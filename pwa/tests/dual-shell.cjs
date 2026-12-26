@@ -4,9 +4,9 @@ const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const root=path.join(__dirname,'../public');
 async function check(kind){
  const phone=kind==='phone';
- const current=phone?'commlink-phone-shell-v5':'sms-shell-v10';
- const stale=phone?'commlink-phone-shell-old':'sms-shell-old';
- const foreign=phone?'sms-shell-v10':'commlink-phone-shell-v2';
+ const current=phone?'commlink-phone-shell-v6':'sms-shell-v11';
+ const stale=phone?'commlink-phone-shell-v5':'sms-shell-v10';
+ const foreign=phone?'sms-shell-v11':'commlink-phone-shell-v6';
  const manifest=JSON.parse(fs.readFileSync(path.join(root,phone?'phone/manifest.webmanifest':'manifest.webmanifest')));
  assert.equal(manifest.id,phone?'/phone/':'/');
  const handlers={},deleted=[],sites=[];

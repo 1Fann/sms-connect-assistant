@@ -129,4 +129,36 @@ textarea:focus-visible { outline: 3px solid #6bbaa9; outline-offset: 3px; }
 .photo-input input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .photo-input:focus-within { outline: 3px solid #6bbaa9; outline-offset: 2px; }
 .connection[data-state="downloading"] #dot, .connection[data-state="deleting"] #dot { background: #d8a02c; animation: pulse 1.4s infinite; }
+html,body{-webkit-text-size-adjust:100%;touch-action:pan-x pan-y}
+.profile-meta { display: grid; gap: 9px; margin-top: 13px; }
+.profile-tags, .profile-dates { list-style: none; padding: 0; margin: 0; }
+.profile-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.profile-tag { max-width: 100%; color: var(--accent-text); background: var(--accent-soft); border-radius: 999px; padding: 4px 9px; font-size: 11px; line-height: 1.45; font-weight: 650; overflow-wrap: anywhere; }
+.is-active .profile-tag { background: #ffffff24; color: #e6fcf0; }
+.profile-dates { display: grid; gap: 5px; }
+.profile-date { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 11px; }
+.is-active .profile-date { background: #ffffff0d; border-color: #ffffff25; }
+.calendar-icon { flex: none; position: relative; width: 15px; height: 15px; border: 1px solid currentColor; border-radius: 3px; color: var(--muted); }
+.calendar-icon::before { content: ""; position: absolute; left: 0; right: 0; top: 4px; border-top: 1px solid currentColor; }
+.is-active .calendar-icon { color: #cde9df; }
+.date-info { flex: 1; min-width: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 7px; }
+.date-label, .date-note { color: var(--muted); font-size: 11px; }
+.date-value { font-weight: 700; font-size: 12px; font-variant-numeric: tabular-nums; }
+.date-note { flex: 0 0 100%; overflow-wrap: anywhere; }
+.is-active .date-label, .is-active .date-note { color: #cde9df; }
+.date-badge { flex: none; padding: 3px 7px; border-radius: 7px; font-size: 10px; font-weight: 700; white-space: nowrap; color: var(--accent-text); background: var(--accent-soft); }
+.date-badge.soon { color: #704600; background: #ffedc2; }
+.date-badge.expired { color: #a43627; background: #fce5de; }
+.is-active .date-badge.valid { color: #165b46; background: #d9f9e7; }
+
+.metadata-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.metadata-actions button { flex: 1; min-width: 105px; }
+#metadataDialog { max-height: calc(100dvh - 36px); overflow: auto; }
+#nicknameFields, #tagRows, .tag-editor-fields { display: grid; gap: 8px; min-width: 0; }
+.tag-editor-row { display: flex; gap: 8px; align-items: flex-start; }
+.tag-editor-fields { flex: 1; }
+.tag-editor-input { min-height: 44px; }
+.remove-tag { color: var(--danger); margin-top: 5px; }
+.tag-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.tag-controls button { flex: 1; }
 

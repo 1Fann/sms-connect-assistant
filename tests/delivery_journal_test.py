@@ -99,7 +99,7 @@ class DeliveryJournalTest(unittest.TestCase):
         offer=sql(HUB,"SELECT row FROM sends WHERE phase IN ('offered','queued')")
         self.assertIsNone(db.execute(offer,('b',)).fetchone())
         db.execute("UPDATE sends SET phase='offered' WHERE id='task'")
-        self.assertFalse(db.execute(sql(HUB,"SELECT row FROM sends WHERE phase IN ('handed','offered','sent')"),('b',)).fetchall())
+        self.assertFalse(db.execute(sql(HUB,"SELECT id FROM sends WHERE phase IN ('handed','offered','sent')"),('b',)).fetchall())
         db.execute(sql(HUB,"UPDATE sends SET phase='handed'"),('b','task'))
         db.execute(sql(HUB,"UPDATE sends SET row=?,phase=? WHERE device=?"),('bad','done','b','task'))
         self.assertEqual(db.execute("SELECT device,phase,row FROM sends").fetchone(),('a','offered','{}'))
@@ -141,10 +141,10 @@ class DeliveryJournalTest(unittest.TestCase):
     def test_sent_remains_inspected_and_old_rows_are_not_starved(self):
         db=self.hub()
         for i in range(150):db.execute('INSERT INTO sends(id,row,sub,phase,device) VALUES(?,?,?,?,?)',(str(i),json.dumps({'id':str(i)}),1,'sent','peer'))
-        query=sql(HUB,"SELECT row FROM sends WHERE phase IN ('handed','offered','sent')")
-        first=[json.loads(row[0])['id'] for row in db.execute(query,('peer',))]
+        query=sql(HUB,"SELECT id FROM sends WHERE phase IN ('handed','offered','sent')")
+        first=[row[0] for row in db.execute(query,('peer',))]
         for i in first:db.execute(sql(HUB,'UPDATE sends SET checked='),(100,'peer',i))
-        second=[json.loads(row[0])['id'] for row in db.execute(query,('peer',))]
+        second=[row[0] for row in db.execute(query,('peer',))]
         self.assertEqual(len(set(first+second)),150)
     def test_new_shared_inbox_push_is_durable_and_deduplicated(self):
         db=self.hub()

@@ -1,5 +1,5 @@
 // App-shell only. Never cache authenticated requests, SMS bodies or credentials.
-const CACHE = 'sms-shell-v10';
+const CACHE = 'sms-shell-v11';
 // Publish an updated shell only after its versioned entry chunks are available.
 async function refreshShell(request, cache) {
   const response=await fetch(request);

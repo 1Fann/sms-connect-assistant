@@ -22,10 +22,10 @@ async function request(path, body, retry = true) {
   return value;
 }
 const titles = {
-  idle: '等待读取', reading: '正在读取', switching: '正在切换', downloading: '正在下载', deleting: '正在删除', ready: 'eSIM 已连接',
+  idle: '等待读取', reading: '正在读取', switching: '正在切换', editing: '正在保存', downloading: '正在下载', deleting: '正在删除', ready: 'eSIM 已连接',
   unknown: '需要核实', error: '读取或操作失败', disabled: '未授权', busy: '其他卡槽正在操作'
 };
-const busy = () => loading || Boolean(state?.busySlot) || ['reading', 'switching', 'downloading', 'deleting', 'busy'].includes(state?.state);
+const busy = () => loading || Boolean(state?.busySlot) || ['reading', 'switching', 'editing', 'downloading', 'deleting', 'busy'].includes(state?.state);
 function error(message = '', id = 'error') {
   const node = $(id);
   node.textContent = message;
@@ -74,6 +74,47 @@ async function copyValue(value, message) {
 function reference(card, profile) {
   return { slot: card.slot, card: card.card, revision: card.revision, profile: profile.id };
 }
+function dateStatus(iso) {
+  const [year, month, day] = iso.split('-').map(Number);
+  const now = new Date();
+  const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const days = Math.round((Date.UTC(year, month - 1, day) - today) / 86400000);
+  if (days < 0) return { label: '已过期', tone: 'expired' };
+  if (days === 0) return { label: '今天到期', tone: 'soon' };
+  return { label: '剩余 ' + days + ' 天', tone: days <= 7 ? 'soon' : 'valid' };
+}
+function profileMetadata(profile) {
+  const labels = Array.isArray(profile.labels) ? profile.labels : [];
+  const dates = Array.isArray(profile.dates) ? profile.dates : [];
+  if (!labels.length && !dates.length) return null;
+  const meta = node('div', 'profile-meta');
+  if (labels.length) {
+    const group = node('ul', 'profile-tags');
+    group.setAttribute('aria-label', '标签');
+    for (const label of labels) group.append(node('li', 'profile-tag', label));
+    meta.append(group);
+  }
+  if (dates.length) {
+    const schedule = node('ul', 'profile-dates');
+    schedule.setAttribute('aria-label', '有效期');
+    for (const tag of dates) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tag.date)) continue;
+      const row = node('li', 'profile-date');
+      const icon = node('span', 'calendar-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      const info = node('div', 'date-info');
+      const value = node('time', 'date-value', tag.date.replaceAll('-', '.'));
+      value.dateTime = tag.date;
+      info.append(node('span', 'date-label', '到期日期'), value);
+      if (tag.note) info.append(node('span', 'date-note', tag.note));
+      const status = dateStatus(tag.date);
+      row.append(icon, info, node('span', 'date-badge ' + status.tone, status.label));
+      schedule.append(row);
+    }
+    if (schedule.childElementCount) meta.append(schedule);
+  }
+  return meta;
+}
 function profileCard(card, profile) {
   const item = node('article', 'profile' + (profile.enabled ? ' is-active' : ''));
   const header = node('div', 'profile-head');
@@ -85,8 +126,9 @@ function profileCard(card, profile) {
   if (profile.provider && profile.provider !== profile.name) identity.append(node('p', 'profile-provider', profile.provider));
   const badge = node('span', 'profile-badge', profile.enabled ? '已启用' : '未启用');
   header.append(symbol, identity, badge);
-  const number = profile.manualNumber || profile.systemNumber;
-  const phone = node('div', 'profile-number' + (!number ? ' missing' : ''), number || '未登记手机号');
+  const number = profile.manualNumber ?? profile.systemNumber;
+  const numberText = number || (profile.manualNumber === '' ? '号码已隐藏' : '未登记手机号');
+  const phone = node('div', 'profile-number' + (!number ? ' missing' : ''), numberText);
   const numberRow = node('div', 'number-row');
   numberRow.append(phone);
   if (number) { const copy = button('复制', 'inline-copy', () => copyValue(number, '号码已复制'), false); copy.setAttribute('aria-label', '复制号码'); numberRow.append(copy); }
@@ -99,6 +141,7 @@ function profileCard(card, profile) {
     editTarget = reference(card, profile);
     $('numberProfile').textContent = '卡槽 ' + card.slot + ' · ' + profile.name;
     $('numberInput').value = number || '';
+    $('numberSystem').hidden = profile.manualNumber == null;
     error('', 'numberError');
     $('numberDialog').showModal();
   }, cannotEdit));
@@ -118,9 +161,21 @@ function profileCard(card, profile) {
       $('deleteDialog').showModal();
     }, cannotEdit));
   }
-  item.append(header, numberRow);
+  item.append(header);
+  const meta = profileMetadata(profile);
+  if (meta) item.append(meta);
+  item.append(numberRow);
   if (number) item.append(node('p', 'source-label', profile.manualNumber ? '号码备注' : profile.systemNumberCurrent ? '系统号码' : '上次系统号码'));
-  item.append(data, actions);
+  item.append(data);
+  if (state.provisioning) {
+    const organize = node('div', 'metadata-actions');
+    organize.append(
+      button('重命名', 'profile-action', () => openMetadata(card, profile, 'name'), cannotEdit),
+      button('管理标签', 'profile-action', () => openMetadata(card, profile, 'tags'), cannotEdit)
+    );
+    item.append(organize);
+  }
+  item.append(actions);
   return item;
 }
 function render() {
@@ -247,24 +302,30 @@ $('apply').onclick = () => {
   if (target) void action('switch', target);
 };
 $('numberCancel').onclick = () => $('numberDialog').close();
-$('numberForm').onsubmit = async event => {
+$('numberForm').onsubmit = event => {
   event.preventDefault();
+  const number = $('numberInput').value.trim();
+  void saveNumber({ number }, number ? '号码已保存' : '号码已隐藏');
+};
+$('numberSystem').onclick = () => void saveNumber({ mode: 'system' }, '已恢复使用系统号码');
+async function saveNumber(change, message) {
   if (!editTarget || busy() || checking) return;
   const target = editTarget;
-  loading = true; $('numberSave').disabled = true; error('', 'numberError');
+  loading = true; $('numberSave').disabled = true; $('numberSystem').disabled = true;
+  error('', 'numberError');
   try {
-    state = await request('number', { ...target, number: $('numberInput').value.trim() });
+    state = await request('number', { ...target, ...change });
     $('numberDialog').close();
     editTarget = undefined;
-    toast('号码已保存');
+    toast(message);
   } catch (e) {
     error(e.message, 'numberError');
     if (e.status === 401) { $('numberDialog').close(); showPair(); }
   } finally {
-    loading = false; $('numberSave').disabled = false;
+    loading = false; $('numberSave').disabled = false; $('numberSystem').disabled = false;
     if (paired) render();
   }
-};
+}
 $('logout').onclick = async () => {
   if (busy()) return;
   try { await request('logout', {}); showPair(); } catch (e) { error(e.message); }
@@ -366,6 +427,86 @@ $('downloadForm').onsubmit = event => {
   $('downloadDialog').close();
   resetDownload();
   void action('download', payload);
+};
+let metadataEdit;
+function addTagRow(kind, value = '', note = '') {
+  const row = node('div', 'tag-editor-row');
+  row.dataset.kind = kind;
+  const fields = node('div', 'tag-editor-fields');
+  const field = node('input', 'tag-editor-input');
+  field.type = kind === 'label' ? 'text' : 'date';
+  field.setAttribute('aria-label', kind === 'label' ? '文字标签' : '到期日期');
+  field.value = value;
+  if (kind === 'label') {
+    field.placeholder = '标签名称';
+    field.maxLength = 64;
+  } else {
+    field.min = '2000-01-01';
+    field.max = '2100-12-31';
+  }
+  field.required = true;
+  fields.append(field);
+  if (kind === 'date') {
+    const caption = node('input', 'tag-note-input');
+    caption.setAttribute('aria-label', '日期备注');
+    caption.placeholder = '日期备注（可选）';
+    caption.maxLength = 64;
+    caption.value = note;
+    fields.append(caption);
+  }
+  const remove = button('−', 'close-button remove-tag', () => row.remove(), false);
+  remove.setAttribute('aria-label', kind === 'label' ? '移除文字标签' : '移除日期标签');
+  row.append(fields, remove);
+  $('tagRows').append(row);
+  return field;
+}
+function openMetadata(card, profile, kind) {
+  metadataEdit = { ...reference(card, profile), kind };
+  const rename = kind === 'name';
+  $('metadataTitle').textContent = rename ? '重命名' : '管理标签';
+  $('metadataProfile').textContent = '卡槽 ' + card.slot + ' · ' + profile.name;
+  $('nicknameFields').hidden = !rename;
+  $('tagFields').hidden = rename;
+  $('nicknameInput').value = profile.nickname || '';
+  $('tagRows').replaceChildren();
+  if (!rename) {
+    for (const label of profile.labels || []) addTagRow('label', label);
+    for (const tag of profile.dates || []) addTagRow('date', tag.date, tag.note);
+  }
+  error('', 'metadataError');
+  $('metadataDialog').showModal();
+}
+$('addLabel').onclick = () => addTagRow('label').focus();
+$('addDate').onclick = () => addTagRow('date').focus();
+$('metadataCancel').onclick = () => $('metadataDialog').close();
+$('metadataForm').onsubmit = async event => {
+  event.preventDefault();
+  if (!metadataEdit || busy() || checking) return;
+  const payload = { ...metadataEdit };
+  if (payload.kind === 'name') {
+    payload.name = $('nicknameInput').value.trim();
+  } else {
+    payload.labels = Array.from($('tagRows').querySelectorAll('[data-kind=label] input'), field => field.value.trim());
+    payload.dates = Array.from($('tagRows').querySelectorAll('[data-kind=date]'), row => {
+      const [date, note] = row.querySelectorAll('input');
+      return { date: date.value, note: note.value.trim() };
+    });
+  }
+  loading = true;
+  $('metadataSave').disabled = true;
+  error('', 'metadataError');
+  clearTimeout(timer);
+  try {
+    state = await request('metadata', payload);
+    $('metadataDialog').close();
+  } catch (e) {
+    if (e.status === 401) { $('metadataDialog').close(); showPair(); }
+    else error(e.message, 'metadataError');
+  } finally {
+    loading = false;
+    $('metadataSave').disabled = false;
+    if (paired) { render(); poll(); }
+  }
 };
 window.addEventListener('pageshow', event => { if (event.persisted && !waiting) void update(false); });
 document.addEventListener('visibilitychange', () => {

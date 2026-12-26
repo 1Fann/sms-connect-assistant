@@ -40,7 +40,9 @@ class DirectoryService internal constructor(private val ctx: Context, internal v
         val contacts=packet.optBoolean("contacts")
         val writes=contacts&&packet.optBoolean("write")
         val calls=packet.optBoolean("calls")
-        db.execSQL("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)",arrayOf(device,if(contacts)1 else 0,if(writes)1 else 0,if(calls)1 else 0))
+        db.execSQL("""INSERT OR REPLACE INTO grants SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (
+            SELECT 1 FROM grants WHERE device=?1 AND contacts=?2 AND writing=?3 AND calls=?4
+            )""",arrayOf(device,if(contacts)1 else 0,if(writes)1 else 0,if(calls)1 else 0))
         val acks=JSONArray()
         val accepted=JSONArray()
         val events=packet.optJSONArray("events")?:JSONArray()
@@ -214,10 +216,12 @@ class DirectoryService internal constructor(private val ctx: Context, internal v
     fun androidContacts(query:String,offset:Int,allowed:(String)->Boolean,favorite:Boolean=false)=AndroidDirectory(this).list(query,offset,allowed,favorite)
     fun androidContact(id:String,allowed:(String)->Boolean)=AndroidDirectory(this).view(id,allowed)
     fun androidMutate(owner:String,action:String,body:JSONObject,allowed:(String)->Boolean)=AndroidDirectory(this).mutate(owner,action,body,allowed).also { result ->
-        if(result.optString("deviceId")=="server" && result.optString("state")=="queued"){
+        if(result.optString("state")=="queued"){
             // The durable mutation committed before this offer. The regular sync loop
             // still replays a pending job after a crash or a transient provider failure.
-            dispatchLocalWrite()
+            val device=result.getString("deviceId")
+            if(device=="server")dispatchLocalWrite()
+            else me.capcom.smsgateway.modules.iphone.PeerHub.get(ctx).wakePeer(device)
         }
     }
 

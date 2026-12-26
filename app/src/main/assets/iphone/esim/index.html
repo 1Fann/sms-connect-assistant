@@ -2,15 +2,15 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#f4f6f8">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="manifest" href="/esim/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/esim/icon.png">
 <link rel="stylesheet" href="/esim/style.css">
-<script defer src="/esim/app.js"></script>
+<script defer src="/esim/app.js?v=2"></script>
 <title>互联 eSIM</title>
-</head>
+<script defer src="/assets/zoom-lock-v1.js"></script></head>
 <body>
 <main>
   <header class="topbar">
@@ -63,9 +63,10 @@
   <form id="numberForm">
     <label for="numberInput">国际电话号码</label>
     <input id="numberInput" type="tel" inputmode="tel" autocomplete="off" maxlength="40" placeholder="+国家区号 手机号">
-    <p class="help-text">以 + 和国家区号开头，留空可删除号码备注。</p>
+    <p class="help-text">以 + 和国家区号开头。留空保存后，这里将隐藏该号码。</p>
     <p id="numberError" class="error" role="alert" hidden></p>
     <button id="numberSave" type="submit" class="primary">保存号码</button>
+    <button id="numberSystem" type="button" class="quiet-button" hidden>恢复显示系统号码</button>
   </form>
 </dialog>
 <dialog id="deleteDialog">
@@ -88,6 +89,25 @@
     <p class="help-text">下载后可在配置列表中选择启用。下载期间请保持红米联网。</p>
     <p id="downloadError" class="error" role="alert" hidden></p>
     <button id="downloadApply" type="submit" class="primary">下载并安装</button>
+  </form>
+</dialog>
+<dialog id="metadataDialog">
+  <div class="dialog-heading"><h2 id="metadataTitle">重命名</h2><button id="metadataCancel" class="close-button" type="button" aria-label="取消">×</button></div>
+  <p id="metadataProfile" class="dialog-detail"></p>
+  <form id="metadataForm">
+    <div id="nicknameFields">
+      <label for="nicknameInput">卡片名称</label>
+      <input id="nicknameInput" maxlength="128" autocomplete="off" placeholder="留空恢复运营商名称">
+    </div>
+    <div id="tagFields" hidden>
+      <div id="tagRows"></div>
+      <div class="tag-controls">
+        <button id="addLabel" class="profile-action" type="button">＋ 文字标签</button>
+        <button id="addDate" class="profile-action" type="button">＋ 日期标签</button>
+      </div>
+    </div>
+    <p id="metadataError" class="error" role="alert" hidden></p>
+    <button id="metadataSave" type="submit" class="primary">保存到 eSIM</button>
   </form>
 </dialog>
 </body>

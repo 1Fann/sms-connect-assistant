@@ -7,8 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="manifest" href="/esim/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/esim/icon.png">
-<link rel="stylesheet" href="/esim/style.css">
-<script defer src="/esim/app.js?v=2"></script>
+<link rel="stylesheet" href="/esim/style.css?v=3">
+<script defer src="/esim/app.js?v=3"></script>
 <title>互联 eSIM</title>
 <script defer src="/assets/zoom-lock-v1.js"></script></head>
 <body>
@@ -35,6 +35,8 @@
     <div id="connection" class="connection" data-state="idle"><span id="dot" aria-hidden="true"></span><div><strong id="stateTitle">等待读取</strong><p id="stateMessage" aria-live="polite"></p></div></div>
     <section id="empty" class="surface empty-card" hidden><span class="empty-icon chip" aria-hidden="true"></span><h2 id="emptyTitle">等待读取</h2><p id="emptyMessage"></p><button id="read" class="primary" type="button">读取卡内配置</button></section>
     <div id="card" hidden>
+      <button id="review" class="profile-action followup" type="button" hidden>我已核对当前配置</button>
+      <button id="receipt" class="profile-action followup" type="button" hidden>处理运营商回执</button>
       <button id="download" class="primary download-button" type="button" hidden>＋ 下载 eSIM</button>
       <section id="activeSection" class="profile-section">
         <div class="section-heading"><h2>当前启用</h2><span id="activeCount"></span></div>

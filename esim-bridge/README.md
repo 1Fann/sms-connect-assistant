@@ -1,6 +1,6 @@
 # CommLink eSIM bridge
 
-This privileged Telephony API adapter supports the signed CommLink client and the verified official 9eSIM Android app (`ee.nekoko.nlpa.flavor1`). The TMAPI implementation files are derived from [NekokoLPA2 OTBridge](https://github.com/iebb/NekokoLPA2/tree/main/otbridge), under the MIT license (see LICENSE). The provider restricts its callers by installed package UID and certificate, isolates open sessions, and restricts CommLink to reading profile information and enabling one existing profile. Root diagnostics may read only. No Secure Element access-control hook is installed.
+This privileged Telephony API adapter supports the signed CommLink client and the verified official 9eSIM Android app (`ee.nekoko.nlpa.flavor1`). The TMAPI implementation files are derived from [NekokoLPA2 OTBridge](https://github.com/iebb/NekokoLPA2/tree/main/otbridge), under the MIT license (see LICENSE). The provider restricts its callers by installed package UID and certificate, isolates open sessions, and allows the signed CommLink app to read, switch and manage profiles through explicitly scoped card sessions. Root diagnostics may read only. No Secure Element access-control hook is installed.
 
 The helper enumerates physical Telephony slots and opens logical channels on the matching active subscription. This avoids relying on an OMAPI reader for each slot. It supports the known NekokoLPA ISD-R identifiers and the equivalent lowercase hex representation for firmware that rejects the uppercase form on rooted devices.
 

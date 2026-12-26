@@ -181,6 +181,22 @@ internal fun Route.esimRoutes(context: Context, store: PrivateStore, pairingLimi
                 call.respond(HttpStatusCode.Conflict, mapOf("error" to (e.message ?: "下载失败")))
             }
         }
+        for (action in listOf("receipt", "review")) post(action) {
+            if (!actionLimit.allow()) return@post call.respond(HttpStatusCode.TooManyRequests)
+            val payload = call.json()
+            val slot = requireNotNull(parseSlot(payload["slot"]))
+            val card = payload["card"].orEmpty()
+            val revision = payload["revision"].orEmpty()
+            require(card.matches(hexId) && revision.matches(hexId) && payload["confirm"] == action)
+            try {
+                val verify = authorization(call)
+                if (action == "review") manager.review(slot, card, revision, verify)
+                else manager.retryReceipt(slot, card, revision, verify)
+                call.respond(HttpStatusCode.Accepted, manager.status(slot))
+            } catch (e: IllegalStateException) {
+                call.respond(HttpStatusCode.Conflict, mapOf("error" to (e.message ?: "未能核实操作")))
+            }
+        }
         post("logout") {
             store.logout(call.request.cookies[cookie].orEmpty())
             for (name in listOf(cookie, refreshCookie, pairCookie))

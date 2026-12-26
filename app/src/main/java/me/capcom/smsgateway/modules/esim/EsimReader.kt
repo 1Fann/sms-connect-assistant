@@ -11,12 +11,24 @@ internal class EsimReader(private val context: Context) {
     private fun call(method: String, extras: Bundle? = null): Bundle {
         check(available()) { "请先在安卓安装并启用兼容的 OTBridge 特权读卡助手" }
         val response = context.contentResolver.call(uri, method, null, extras)
-        check(response?.getBoolean("ok") == true) { "OTBridge 操作失败，请在安卓检查读卡权限及 SIM 状态" }
+        if (response?.getBoolean("ok") != true) {
+            if (response?.getString("errorCode") == "NO_MANAGEMENT_APP") {
+                error("未发现 eSIM 管理应用。普通 SIM 卡不支持读取配置。")
+            }
+            if (method == "connectLogicalChannel") error("无法打开读卡通道，请检查卡片状态或关闭其他读卡应用")
+            error("读卡助手操作失败，请在安卓检查读卡权限及 SIM 状态")
+        }
         return requireNotNull(response)
     }
     fun supportsProvisioning(): Boolean = runCatching {
         call("capabilities").getBoolean("provisioning")
     }.getOrDefault(false)
+
+    fun slotStatus(slot: Int): SlotStatus = runCatching {
+        val result = call("slotStatus", Bundle().apply { putInt("logicalSlot", slot - 1) })
+        SlotStatus(result.getString("presence") ?: "unknown", result.getString("iccid").orEmpty(),
+            result.getInt("service", -1), result.getBoolean("roaming"), result.getString("epoch"))
+    }.getOrDefault(SlotStatus("unknown")) // Older bridge: no inference from the other SIM.
 
     fun tac(slot: Int): ByteArray {
         val raw = call("deviceTac", Bundle().apply { putInt("logicalSlot", slot - 1) }).getString("tac").orEmpty()
@@ -25,6 +37,13 @@ internal class EsimReader(private val context: Context) {
     }
 
     fun <T> session(slot: Int, provisioning: Boolean = false, operation: (String) -> T): T {
+        when (slotStatus(slot).presence) {
+            "absent" -> error("卡槽 $slot 未插卡")
+            "fault" -> error("卡槽 $slot 的 SIM 卡异常，请在安卓检查")
+            "locked" -> error("请先在安卓解锁卡槽 $slot 的 SIM 卡")
+            "loading" -> error("卡槽 $slot 正在初始化，请稍后重试")
+            "occupied" -> error("卡槽 $slot 正由其他应用读取，请先关闭其读卡会话")
+        }
         val slots = call("listSlots").getParcelableArrayList<Bundle>("slots").orEmpty()
         val candidates = slots.filter {
             it.getString("transport") == "tmapi" && it.getBoolean("present") &&
@@ -32,11 +51,12 @@ internal class EsimReader(private val context: Context) {
         }
         check(candidates.size == 1) { "未检测到所选卡槽的可用 SIM 卡" }
         val id = requireNotNull(candidates.single().getString("id"))
-        val channel = runCatching { call("connectLogicalChannel", Bundle().apply {
+        val channel = call("connectLogicalChannel", Bundle().apply {
             putString("slotId", id)
+            putInt("logicalSlot", slot - 1)
             putStringArrayList("aids", arrayListOf(Es10.aid))
             putBoolean("provisioning", provisioning)
-        }).getString("connectionId") }.getOrNull() ?: error("未能打开 eSIM 管理通道。普通 SIM 卡不支持配置读取；若为 eSIM，请先关闭其他读卡应用。")
+        }).getString("connectionId") ?: error("读卡助手未返回有效通道")
         try {
             return operation(channel)
         } finally {

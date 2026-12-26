@@ -1,0 +1,15 @@
+{
+  "version": "0.9.32",
+  "versionCode": 84,
+  "name": "CommLink-0.9.32.apk",
+  "size": 19836717,
+  "sha256": "3bb9b42df176d6d1c2166efce2626394d6cf59da7fb20f76f9889dad4f29540a",
+  "signerSha256": "9e85f4c7e8330d222008aba01bac091f929ddd7b4db6d2621d1aa6834227de51",
+  "esimBridge": {
+    "version": "1.5",
+    "versionCode": 6,
+    "name": "CommLink-eSIM-Bridge-1.5-magisk.zip",
+    "size": 604109,
+    "sha256": "8ca1915edd87dd340e7f52184ecd77a27d8f8ea2c77f10f8aa166869f60a94ec"
+  }
+}

@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const slotButtons = Array.from(document.querySelectorAll('[data-slot]'));
 let state, paired = false, waiting = false, loading = false, checking = false;
 let timer, toastTimer, selected, editTarget, deleteTarget, downloadTarget, rotating;
-let selectedSlot = 0;
+let selectedSlot = 0, connectionFailures = 0;
 try { selectedSlot = Number(localStorage.getItem('esim-slot')) || 0; } catch {}
 if (![1, 2].includes(selectedSlot)) selectedSlot = 0;
 
@@ -22,10 +22,10 @@ async function request(path, body, retry = true) {
   return value;
 }
 const titles = {
-  idle: '等待读取', reading: '正在读取', switching: '正在切换', editing: '正在保存', downloading: '正在下载', deleting: '正在删除', ready: 'eSIM 已连接',
+  idle: '等待读取', reading: '正在读取', switching: '正在切换', editing: '正在保存', downloading: '正在下载', deleting: '正在删除', ready: '已读取卡内配置', notifying: '正在处理回执',
   unknown: '需要核实', error: '读取或操作失败', disabled: '未授权', busy: '其他卡槽正在操作'
 };
-const busy = () => loading || Boolean(state?.busySlot) || ['reading', 'switching', 'editing', 'downloading', 'deleting', 'busy'].includes(state?.state);
+const busy = () => loading || Boolean(state?.busySlot) || ['reading', 'switching', 'editing', 'downloading', 'deleting', 'notifying', 'busy'].includes(state?.state);
 function error(message = '', id = 'error') {
   const node = $(id);
   node.textContent = message;
@@ -178,6 +178,17 @@ function profileCard(card, profile) {
   item.append(actions);
   return item;
 }
+const slotLabels = {
+  absent: '未插卡', fault: '卡片异常', locked: '需要解锁', loading: '初始化中', occupied: '读卡器占用'
+};
+const networkLabels = {
+  registered: '已启用 · 已注册网络', roaming: '已启用 · 漫游网络',
+  noService: '已启用 · 暂无服务', emergency: '已启用 · 仅限紧急呼叫',
+  powerOff: '已启用 · 蜂窝网络已关闭', absent: '卡片已移除，请重新读取',
+  locked: 'SIM 卡需要解锁', fault: 'SIM 卡异常', inactive: '没有启用的配置',
+  unverified: '已读卡 · 无法核实网络状态', registering: 'SIM 正在初始化',
+  mismatch: '安卓识别的线路与当前配置不一致'
+};
 function render() {
   if (!state) return;
   paired = true;
@@ -190,16 +201,27 @@ function render() {
     el.setAttribute('aria-pressed', String(slot === state.slot));
     el.disabled = !permitted || isBusy;
     $('slot' + slot + 'Hint').textContent = !permitted ? '未授权' :
-      state.busySlot === slot ? '操作中' : slot === state.slot ? '当前查看' : '点按读取';
+      state.busySlot === slot ? '操作中' : slotLabels[state.slots?.[slot]] ||
+      (slot === state.slot ? state.card ? 'eSIM · 当前查看' : '当前查看' : '点按读取');
   }
-  $('connection').dataset.state = state.state;
-  $('stateTitle').textContent = titles[state.state] || '状态未知';
-  $('stateMessage').textContent = state.message || '';
+  const live = state.state === 'ready' && state.card && state.network;
+  const warning = live && !['registered', 'roaming', 'inactive'].includes(live);
+  $('connection').dataset.state = state.checkingNetwork ? 'pending' : warning ? 'warning' : state.state;
+  $('stateTitle').textContent = state.checkingNetwork ? '已启用 · 正在核对网络注册' :
+    networkLabels[live] || titles[state.state] || '状态未知';
+  const help = live === 'mismatch' && !state.checkingNetwork ? '请重新读取卡片，核对安卓当前线路。' :
+    live === 'unverified' ? '请确认读卡助手已更新至 1.5。' :
+    live === 'noService' && !state.checkingNetwork ? '请在安卓检查信号与运营商注册状态。' : '';
+  $('stateMessage').textContent = [state.message, help].filter(Boolean).join(' · ');
   $('refresh').disabled = isBusy || !allowed.includes(state.slot);
   $('refresh').classList.toggle('spinning', isBusy);
   $('logout').disabled = isBusy;
   const card = state.card;
   $('card').hidden = !card;
+  $('review').hidden = !card || !state.review;
+  $('receipt').hidden = !card || !state.receipts;
+  $('receipt').textContent = '处理运营商回执（' + Math.min(state.receipts || 0, 3) + ' / ' + (state.receipts || 0) + ' 条）';
+  $('receipt').disabled = $('review').disabled = isBusy;
   $('download').hidden = !state.provisioning;
   $('download').disabled = isBusy || state.state !== 'ready';
   $('empty').hidden = Boolean(card);
@@ -223,8 +245,8 @@ function render() {
 }
 function poll() {
   clearTimeout(timer);
-  if (paired && !document.hidden && busy()) {
-    timer = setTimeout(() => update(false), 1800);
+  if (paired && !document.hidden && (busy() || state?.checkingNetwork)) {
+    timer = setTimeout(() => update(false), busy() ? 1800 : 4000);
   }
 }
 async function update(autoRead = false) {
@@ -236,18 +258,23 @@ async function update(autoRead = false) {
     if (next.allowedSlots?.length && !next.allowedSlots.includes(next.slot)) {
       next = await request('status');
     }
-    applyState(next);
+    connectionFailures = 0;
+    shouldRead = autoRead && !next.busySlot && next.allowedSlots?.includes(next.slot) &&
+      ['idle', 'ready', 'error', 'unknown'].includes(next.state) && !next.fresh &&
+      !(next.checkingNetwork && next.network !== 'mismatch');
+    // Never flash a previous card while a fresh read is being scheduled.
+    applyState(shouldRead ? { ...next, state: 'idle', message: '正在核对卡片', card: null, provisioning: false } : next);
     error();
-    shouldRead = autoRead && !busy() && next.allowedSlots?.includes(next.slot) && ['idle', 'ready'].includes(next.state);
     poll();
   } catch (e) {
     if (e.status === 401) showPair();
     else {
       $('startup').hidden = true;
-      if (paired && state) { state = { ...state, state: 'unknown', card: null, busySlot: null }; render(); }
+      if (paired && state) { state = { ...state, state: 'unknown', card: null, busySlot: null, checkingNetwork: false, provisioning: false }; render(); }
       else $('refresh').disabled = false;
       error('连接中断，请刷新重试。');
-      if (paired && !document.hidden) timer = setTimeout(() => update(false), 5000);
+      // A sleeping gateway must not keep a foreground page polling indefinitely.
+      if (paired && !document.hidden && ++connectionFailures <= 3) timer = setTimeout(() => update(false), 5000);
     }
   } finally { checking = false; }
   if (shouldRead) await readSlot();
@@ -267,7 +294,7 @@ async function action(path, body) {
     if (e.status === 401) showPair();
     else if (paired && state) {
       // A lost response might still have initiated a switch. Require a fresh server state.
-      state = { ...state, state: 'unknown', card: null, busySlot: null };
+      state = { ...state, state: 'unknown', card: null, busySlot: null, checkingNetwork: false, provisioning: false };
     }
   } finally { loading = false; }
   if (paired) { render(); poll(); }
@@ -285,7 +312,7 @@ for (const el of slotButtons) {
   el.onclick = async () => {
     if (busy() || checking || el.disabled) return;
     const slot = Number(el.dataset.slot);
-    if (slot === selectedSlot) return;
+    if (slot === selectedSlot) return readSlot();
     rememberSlot(slot);
     state = { ...state, slot, state: 'idle', message: '请选择读取配置', card: null };
     render();
@@ -294,6 +321,14 @@ for (const el of slotButtons) {
 }
 $('read').onclick = readSlot;
 $('refresh').onclick = () => paired ? readSlot() : update(true);
+for (const name of ['review', 'receipt']) {
+  $(name).onclick = () => {
+    const card = state?.card;
+    if (!card || checking || busy()) return;
+    if (name === 'review' && !window.confirm('确认已核对卡内配置？将结束上次操作的核对，不会重新写卡。')) return;
+    void action(name, { slot: card.slot, card: card.card, revision: card.revision, confirm: name });
+  };
+}
 $('cancel').onclick = () => $('confirm').close();
 $('confirm').addEventListener('close', () => { selected = undefined; });
 $('apply').onclick = () => {
@@ -366,7 +401,7 @@ $('download').onclick = () => {
   resetDownload();
   const card = state.card;
   downloadTarget = { slot: card.slot, card: card.card, revision: card.revision };
-  $('downloadSlot').textContent = '安装到红米 · 卡槽 ' + card.slot;
+  $('downloadSlot').textContent = '安装到安卓主设备 · 卡槽 ' + card.slot;
   $('downloadDialog').showModal();
 };
 $('downloadCancel').onclick = () => $('downloadDialog').close();
@@ -508,10 +543,29 @@ $('metadataForm').onsubmit = async event => {
     if (paired) { render(); poll(); }
   }
 };
-window.addEventListener('pageshow', event => { if (event.persisted && !waiting) void update(false); });
+// Coalesce iOS pageshow + visibilitychange. Never dismiss a draft or retry a write on resume.
+let resumeTimer;
+function resume() {
+  clearTimeout(resumeTimer);
+  if (document.hidden || waiting || !paired) return;
+  if (!loading && !checking && !busy() && !document.querySelector('dialog[open]')) {
+    $('card').hidden = true;
+    $('stateTitle').textContent = '正在核对卡片';
+    $('stateMessage').textContent = '';
+    $('connection').dataset.state = 'pending';
+  }
+  resumeTimer = setTimeout(() => {
+    if (document.hidden || waiting || !paired) return;
+    if (loading || checking) { resume(); return; }
+    const editing = Boolean(document.querySelector('dialog[open]'));
+    void update(!editing && !busy());
+  }, 200);
+}
+window.addEventListener('pageshow', event => { if (event.persisted) resume(); });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) clearTimeout(timer);
-  else if (!waiting) void update(false);
+  if (document.hidden) {
+    clearTimeout(timer);
+    clearTimeout(resumeTimer);
+  } else resume();
 });
 void update(true);
-

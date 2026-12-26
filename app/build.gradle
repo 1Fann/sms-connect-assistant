@@ -21,8 +21,8 @@ android {
         applicationId "me.capcom.smsgateway.iphone"
         minSdk 21
         targetSdk 33
-        versionCode 83
-        versionName "0.9.31"
+        versionCode 84
+        versionName "0.9.32"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }

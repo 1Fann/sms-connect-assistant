@@ -16,6 +16,7 @@ import java.util.concurrent.Executors
 /** The remote client can read installed profiles, label their numbers and enable one profile. */
 internal class EsimManager(private val context: Context) {
     private val prefs = context.getSharedPreferences("commlink-esim", 0)
+    private val journal = EsimJournal(prefs)
     private val reader = EsimReader(context)
     private val executor = Executors.newSingleThreadExecutor()
 
@@ -29,7 +30,9 @@ internal class EsimManager(private val context: Context) {
     data class State(
         val state: String, val message: String, val card: CardView? = null,
         val slot: Int = 0, val allowedSlots: List<Int> = emptyList(), val busySlot: Int? = null,
-        val provisioning: Boolean = false
+        val provisioning: Boolean = false, val network: String? = null,
+        val slots: Map<Int, String> = emptyMap(), val receipts: Int = 0, val review: Boolean = false,
+        val checkingNetwork: Boolean = false, val fresh: Boolean = false
     )
     private data class Snapshot(val eid: String, val profiles: List<Es10.Profile>) {
         val card get() = PrivateStore.hash(eid)
@@ -55,6 +58,21 @@ internal class EsimManager(private val context: Context) {
 
     private var current = State("idle", "请选择读取配置")
     private var busySlot: Int? = null
+    private var networkDeadline = 0L
+    private var snapshotEpoch: String? = null
+    private var readAt = 0L
+    private fun now() = android.os.SystemClock.elapsedRealtime()
+
+    private fun execute(slot: Int, block: () -> Unit) {
+        executor.execute {
+            try {
+                block()
+            } catch (_: Exception) {
+                // Any unexpected readback or journal failure must release the UI lock.
+                finish(State("unknown", "操作未能核实，请重新读取卡槽 $slot，避免重复提交", slot = slot))
+            }
+        }
+    }
 
     @Synchronized fun status(requestedSlot: Int? = null): State {
         val allowed = allowedSlots()
@@ -71,8 +89,18 @@ internal class EsimManager(private val context: Context) {
                 if (it.manualNumber == "") it.copy(systemNumber = null, systemNumberCurrent = false) else it
             })
         }
+        val live = if (busySlot == null && slot in allowed) allowed.associateWith(reader::slotStatus) else emptyMap()
+        val enabled = visibleCard?.profiles?.singleOrNull { it.enabled }
+        val network = if (visibleCard != null && state.state == "ready") live[slot]?.network(enabled?.iccid) else null
+        val checking = network in listOf("registering", "mismatch", "noService", "emergency") && now() < networkDeadline
+        val fresh = state.state == "ready" && snapshotEpoch != null && live[slot]?.epoch == snapshotEpoch &&
+            now() - readAt < 120_000L && live[slot]?.presence == "present" &&
+            network !in listOf("mismatch", "unverified", "registering")
+        if (network == "registered" || network == "roaming") networkDeadline = 0L
         return state.copy(card = visibleCard, slot = slot, allowedSlots = allowed, busySlot = busySlot,
-            provisioning = state.state == "ready" && reader.supportsProvisioning())
+            provisioning = state.state == "ready" && reader.supportsProvisioning(),
+            network = network, checkingNetwork = checking, fresh = fresh, slots = live.mapValues { it.value.presence },
+            receipts = if (state.state == "ready" && visibleCard != null) journal.receipts(visibleCard.card).size else 0)
     }
 
     @Synchronized fun configure(selectedMode: Int) {
@@ -84,6 +112,7 @@ internal class EsimManager(private val context: Context) {
         }
         check(prefs.edit().putBoolean("enabled", selectedMode != 0).putInt("slot-mode", selectedMode).putInt("slot", preferred).commit())
         current = State("idle", "请选择读取配置")
+        networkDeadline = 0L
     }
     @Synchronized fun configuredMode() = mode()
 
@@ -148,11 +177,32 @@ internal class EsimManager(private val context: Context) {
         val slot = checkConfigured(requestedSlot)
         busySlot = slot
         current = State("reading", "正在读取卡内配置", slot = slot)
-        executor.execute {
+        networkDeadline = 0L
+        execute(slot) {
             try {
-                val view = reader.session(slot) { snapshot(it).view(slot) }
-                if (pendingSlot() == slot) prefs.edit().putBoolean("inflight", false).remove("inflight-slot").commit()
-                finish(State("ready", "已读取卡内配置", view, slot))
+                val epoch = reader.slotStatus(slot).epoch
+                val actual = reader.session(slot) { snapshot(it) }
+                synchronized(this) {
+                    snapshotEpoch = epoch
+                    readAt = now()
+                    networkDeadline = readAt + 60_000L
+                }
+                val view = actual.view(slot)
+                if (pendingSlot() == slot) {
+                    val change = journal.pending()
+                    if (change.card.isNotEmpty() && actual.card != change.card) {
+                        finish(State("unknown", "卡片已更换，请将原卡放回卡槽 $slot 后核实上次操作", slot = slot))
+                        return@execute
+                    }
+                    val target = actual.profiles.singleOrNull { actual.id(it) == change.profile }
+                    if (!change.matches(actual.card, target != null, target?.enabled == true,
+                            target?.let { PrivateStore.hash(it.rawNickname) })) {
+                        finish(State("unknown", "上次操作未能确认，请核对下方实际配置。不会自动重试写卡。", view, slot, review = true))
+                        return@execute
+                    }
+                    journal.finish(change)
+                    finish(State("ready", "已核实上次操作结果", view, slot))
+                } else finish(State("ready", "已读取卡内配置", view, slot))
             } catch (e: Exception) {
                 finish(State("error", e.message ?: "读取失败", slot = slot))
             }
@@ -211,7 +261,7 @@ internal class EsimManager(private val context: Context) {
         check(pendingSlot() == null) { "请先读取上次操作的卡槽，核实结果" }
         check(authorized()) { "当前授权已失效" }
         beginCardChange(slot, "editing", "正在保存卡片名称和标签", view)
-        executor.execute {
+        execute(slot) {
             var submitted = false
             var rejected = false
             var expected = ""
@@ -223,7 +273,7 @@ internal class EsimManager(private val context: Context) {
                     expected = transform(target.rawNickname)
                     if (target.rawNickname == expected) return@session true
                     check(authorized() && slot in allowedSlots()) { "当前授权已失效" }
-                    markCardChange(slot)
+                    journal.start(slot, CardChange(card, "metadata", profile, PrivateStore.hash(expected)))
                     submitted = true
                     val response = reader.storeData(channel, Es10.setNickname(target.rawIccid, expected))
                     if (response.isNotEmpty() && Es10.result(response, 0xBF29) != 0) {
@@ -238,7 +288,7 @@ internal class EsimManager(private val context: Context) {
                 }
             } catch (e: Exception) {
                 if (!submitted || rejected) {
-                    if (submitted) clearCardChange()
+                    if (submitted) journal.finish()
                     finish(State("error", e.message ?: "未能保存名称和标签", view, slot))
                     return@execute
                 }
@@ -248,7 +298,7 @@ internal class EsimManager(private val context: Context) {
                 if (attempt > 0) Thread.sleep(1000L)
                 val actual = runCatching { reader.session(slot) { snapshot(it) } }.getOrNull() ?: return@repeat
                 if (actual.card == card && actual.profiles.any { actual.id(it) == profile && it.rawNickname == expected }) {
-                    clearCardChange()
+                    journal.finish()
                     finish(State("ready", "名称和标签已写入 eSIM", actual.view(slot), slot))
                     return@execute
                 }
@@ -265,10 +315,10 @@ internal class EsimManager(private val context: Context) {
         check(view.profiles.any { it.id == profile && it.switchable && !it.enabled }) { "所选配置不可切换" }
         ensureSwitchSafe()
         check(authorized()) { "当前授权已失效" }
-        check(prefs.edit().putBoolean("inflight", true).putInt("inflight-slot", targetSlot).commit()) { "无法保存切换状态" }
+        snapshotEpoch = null
         busySlot = targetSlot
         current = State("switching", "正在切换，请等待卡片重新注册", view, targetSlot)
-        executor.execute {
+        execute(targetSlot) {
             var submitted = false
             var rejected = false
             try {
@@ -279,6 +329,7 @@ internal class EsimManager(private val context: Context) {
                     check(target.operational && !target.enabled)
                     ensureSwitchSafe()
                     check(authorized() && targetSlot in allowedSlots()) { "当前授权已失效" }
+                    journal.start(targetSlot, CardChange(card, "switch", profile))
                     submitted = true
                     val reply = reader.send(channel, Es10.enable(target.rawIccid))
                     if (reply.sw == 0x9000) {
@@ -291,23 +342,29 @@ internal class EsimManager(private val context: Context) {
                 }
             } catch (e: Exception) {
                 if (!submitted || rejected) {
-                    prefs.edit().putBoolean("inflight", false).remove("inflight-slot").commit()
+                    if (submitted) journal.finish()
                     finish(State("error", e.message ?: "切换未执行", slot = targetSlot))
                     return@execute
                 }
                 // A REFRESH can disconnect the card before its response is received.
                 // Read back only, never resend the switch.
             }
-            repeat(7) { attempt ->
-                Thread.sleep(if (attempt == 0) 3000L else 5000L)
-                val found = runCatching { reader.session(targetSlot) { snapshot(it) } }.getOrNull() ?: return@repeat
+            val deadline = now() + 48_000L
+            progress(targetSlot, "等待 SIM 重新加载，正在核对启用配置")
+            while (now() < deadline) {
+                Thread.sleep(3000L)
+                val found = runCatching { reader.session(targetSlot) { snapshot(it) } }.getOrNull() ?: continue
                 if (found.card != card) {
                     finish(State("unknown", "卡片已变化，无法确认切换结果", slot = targetSlot))
                     return@execute
                 }
                 if (found.profiles.any { found.id(it) == profile && it.enabled }) {
-                    prefs.edit().putBoolean("inflight", false).remove("inflight-slot").commit()
-                    finish(State("ready", "已确认目标 eSIM 启用，运营商网络注册以安卓为准", found.view(targetSlot), targetSlot))
+                    journal.finish()
+                    val confirmed = found.view(targetSlot)
+                    synchronized(this) {
+                        networkDeadline = now() + 60_000L
+                        finish(State("ready", "已核对卡内启用配置", confirmed, targetSlot))
+                    }
                     return@execute
                 }
             }
@@ -324,16 +381,9 @@ internal class EsimManager(private val context: Context) {
     }
 
     @Synchronized private fun beginCardChange(slot: Int, state: String, message: String, view: CardView) {
+        snapshotEpoch = null
         busySlot = slot
         current = State(state, message, view, slot)
-    }
-
-    private fun markCardChange(slot: Int) {
-        check(prefs.edit().putBoolean("inflight", true).putInt("inflight-slot", slot).commit()) { "无法保存 eSIM 操作状态" }
-    }
-
-    private fun clearCardChange() {
-        prefs.edit().putBoolean("inflight", false).remove("inflight-slot").commit()
     }
 
     @Synchronized private fun progress(slot: Int, message: String) {
@@ -346,10 +396,9 @@ internal class EsimManager(private val context: Context) {
         check(view.profiles.any { it.id == profile && !it.enabled && it.switchable }) { "只能删除未启用的运营商配置" }
         checkWrite(authorized)
         beginCardChange(slot, "deleting", "正在核对要删除的配置", view)
-        executor.execute {
+        execute(slot) {
             var sent = false
             var refused = false
-            var raw: ByteArray? = null
             try {
                 reader.session(slot, provisioning = true) { channel ->
                     val actual = snapshot(channel)
@@ -358,8 +407,7 @@ internal class EsimManager(private val context: Context) {
                     check(!target.enabled && target.operational) { "只能删除未启用的运营商配置" }
                     ensureSwitchSafe()
                     check(authorized() && slot in allowedSlots()) { "当前授权已失效" }
-                    markCardChange(slot)
-                    raw = target.rawIccid
+                    journal.start(slot, CardChange(card, "delete", profile))
                     sent = true
                     val response = reader.send(channel, Es10.delete(target.rawIccid))
                     if (response.sw == 0x9000 && Es10.result(response.data, 0xBF33) != 0) {
@@ -369,12 +417,12 @@ internal class EsimManager(private val context: Context) {
                 }
             } catch (e: Exception) {
                 if (!sent || refused) {
-                    if (sent) clearCardChange()
+                    if (sent) journal.finish()
                     finish(State("error", e.message ?: "删除未执行", slot = slot))
                     return@execute
                 }
             }
-            verifyCardChange(slot, card, raw, "配置已删除", 0x10, authorized) { confirmed ->
+            verifyCardChange(slot, card, "配置已删除", authorized) { confirmed ->
                 confirmed.profiles.none { confirmed.id(it) == profile }
             }
         }
@@ -386,7 +434,7 @@ internal class EsimManager(private val context: Context) {
         val view = checkedView(slot, card, revision)
         checkWrite(authorized)
         beginCardChange(slot, "downloading", "正在连接 eSIM 卡", view)
-        executor.execute {
+        execute(slot) {
             var raw: ByteArray? = null
             try {
                 val provisioning = EsimProvisioning(reader, SmdpClient(context))
@@ -398,7 +446,7 @@ internal class EsimManager(private val context: Context) {
                     }, { target ->
                         check(before.profiles.none { it.rawIccid.contentEquals(target) }) { "此 eSIM 配置已经安装" }
                         ensureSwitchSafe()
-                        markCardChange(slot)
+                        journal.start(slot, CardChange(card, "download", PrivateStore.hash(before.eid + ":" + Es10.decodeIccid(target))))
                         raw = target
                     })
                 }
@@ -414,7 +462,7 @@ internal class EsimManager(private val context: Context) {
                 }
             }
             val expected = requireNotNull(raw)
-            verifyCardChange(slot, card, expected, "eSIM 已下载，可在列表中选择启用", 0x80, authorized) { confirmed ->
+            verifyCardChange(slot, card, "eSIM 已下载，可在列表中选择启用", authorized) { confirmed ->
                 confirmed.profiles.any { it.rawIccid.contentEquals(expected) }
             }
         }
@@ -422,7 +470,7 @@ internal class EsimManager(private val context: Context) {
     }
 
     private fun verifyCardChange(
-        slot: Int, card: String, iccid: ByteArray?, success: String, notification: Int,
+        slot: Int, card: String, success: String,
         authorized: () -> Boolean, confirmed: (Snapshot) -> Boolean
     ) {
         progress(slot, "正在重新读取卡片，核实操作结果")
@@ -434,17 +482,66 @@ internal class EsimManager(private val context: Context) {
                 return
             }
             if (confirmed(actual)) {
-                clearCardChange()
-                val notified = if (iccid == null || !authorized()) false else runCatching {
-                    val provision = EsimProvisioning(reader, SmdpClient(context))
-                    provision.notify(slot, actual.eid, iccid, notification, authorized)
-                }.getOrDefault(false)
+                val change = journal.pending()
+                journal.finish(change)
+                val notified = deliver(slot, actual.eid, change, authorized)
                 val message = if (notified) success else "$success。运营商回执待处理"
-                finish(State("ready", message, actual.view(slot), slot))
+                // The carrier request can take tens of seconds. Do not publish a pre-request card view.
+                val after = reader.session(slot) { snapshot(it) }
+                check(after.card == card && confirmed(after))
+                finish(State("ready", message, after.view(slot), slot))
                 return
             }
         }
         finish(State("unknown", "结果未确认，请重新读取此卡槽核实，避免重复提交", slot = slot))
+    }
+
+    private fun deliver(slot: Int, eid: String, change: CardChange, authorized: () -> Boolean): Boolean = runCatching {
+        check(authorized() && PrivateStore.hash(eid) == change.card)
+        val provision = EsimProvisioning(reader, SmdpClient(context))
+        journal.deliver(change) { delivered, record ->
+            provision.notify(slot, eid, change.profile, requireNotNull(change.notification), authorized, delivered, record)
+        }
+    }.getOrDefault(false)
+
+    @Synchronized fun retryReceipt(slot: Int, card: String, revision: String, authorized: () -> Boolean): Int {
+        checkConfigured(slot)
+        val view = checkedView(slot, card, revision)
+        checkWrite(authorized)
+        val receipts = journal.receipts(card).take(3)
+        check(receipts.isNotEmpty()) { "没有待处理回执" }
+        beginCardChange(slot, "notifying", "正在核对并提交运营商回执", view)
+        execute(slot) {
+            val actual = reader.session(slot) { snapshot(it) }
+            check(actual.card == card && actual.revision == revision)
+            val ok = receipts.map { deliver(slot, actual.eid, it, authorized) }.all { it }
+            val after = reader.session(slot) { snapshot(it) }
+            check(after.card == card)
+            finish(State("ready", if (ok) "已核对运营商回执" else "回执尚未完成，请稍后重试", after.view(slot), slot))
+        }
+        return slot
+    }
+
+    @Synchronized fun review(slot: Int, card: String, revision: String, authorized: () -> Boolean): Int {
+        checkConfigured(slot)
+        val view = current.card
+        check(pendingSlot() == slot && current.review && view != null && view.slot == slot &&
+            view.card == card && view.revision == revision) { "请重新读取并核对卡片" }
+        check(authorized())
+        beginCardChange(slot, "reading", "正在重新核实卡片", view)
+        execute(slot) {
+            val actual = reader.session(slot) { snapshot(it) }
+            check(actual.card == card && actual.revision == revision && authorized())
+            val change = journal.pending()
+            check(change.card.isEmpty() || change.card == card)
+            val target = actual.profiles.singleOrNull { actual.id(it) == change.profile }
+            // A late modem response may have completed the write since the first review.
+            val completed = change.matches(card, target != null, target?.enabled == true,
+                target?.let { PrivateStore.hash(it.rawNickname) })
+            journal.finish(if (completed) change else null)
+            finish(State("ready", "已按当前配置结束核对，未重新执行上次操作", actual.view(slot), slot))
+        }
+        return slot
     }
 
     companion object {

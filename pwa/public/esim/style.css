@@ -161,4 +161,10 @@ html,body{-webkit-text-size-adjust:100%;touch-action:pan-x pan-y}
 .remove-tag { color: var(--danger); margin-top: 5px; }
 .tag-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .tag-controls button { flex: 1; }
-
+.connection[data-state="pending"] #dot { background: #d8a02c; }
+.connection[data-state="warning"] #dot { background: #dc6333; }
+.connection[data-state="warning"] strong { color: #c05522; }
+.followup { width: 100%; margin: 0 0 14px; min-height: 44px; }
+@media (prefers-color-scheme: dark) {
+  .connection[data-state="warning"] strong { color: #ffab83; }
+}

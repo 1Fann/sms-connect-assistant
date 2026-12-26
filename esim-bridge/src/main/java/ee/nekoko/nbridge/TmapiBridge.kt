@@ -209,14 +209,14 @@ class TmapiBridge(private val context: Context) {
             }.getOrDefault(false)
             val ports = readPorts(card, cardClass, slotIndex)
             val usePortSuffix = shouldUsePortSuffix(ports)
-            val simState = runCatching { telephonyManager.getSimState(slotIndex) }.getOrDefault(0)
-
             ports.forEach { port ->
                 val portIndex = port["portIndex"] as Int
                 val logicalSlotIndex = port["logicalSlotIndex"] as Int
                 val isActive = (port["isActive"] as? Int) == 1
+                val simState = runCatching { telephonyManager.getSimState(logicalSlotIndex) }.getOrDefault(0)
                 val present = resolvePresent(
                     slotIndex = slotIndex,
+                    logicalSlotIndex = logicalSlotIndex,
                     portIndex = portIndex,
                     isActivePort = isActive,
                     simState = simState,
@@ -227,7 +227,7 @@ class TmapiBridge(private val context: Context) {
                     TAG,
                     "TMAPI slot=$slotIndex port=$portIndex present=$present " +
                         "(slotCardState=${slotCardStates[slotIndex]}, simState=$simState, " +
-                        "isActivePort=$isActive, activeSub=${activeSubscriptionSlots.contains(slotIndex)})",
+                        "isActivePort=$isActive, activeSub=${activeSubscriptionSlots.contains(logicalSlotIndex)})",
                 )
                 slots += SlotDescriptor(
                     id = "tmapi:slot:$slotIndex:port:$portIndex",
@@ -303,6 +303,7 @@ class TmapiBridge(private val context: Context) {
 
     private fun resolvePresent(
         slotIndex: Int,
+        logicalSlotIndex: Int = slotIndex,
         portIndex: Int,
         isActivePort: Boolean,
         simState: Int,
@@ -315,7 +316,7 @@ class TmapiBridge(private val context: Context) {
             CARD_STATE_INFO_RESTRICTED,
             CARD_STATE_INFO_ERROR -> return true
         }
-        if (activeSubscriptionSlots.contains(slotIndex)) {
+        if (activeSubscriptionSlots.contains(logicalSlotIndex)) {
             return true
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && portIndex > 0) {

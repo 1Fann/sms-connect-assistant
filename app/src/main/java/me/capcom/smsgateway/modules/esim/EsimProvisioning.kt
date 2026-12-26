@@ -2,6 +2,7 @@ package me.capcom.smsgateway.modules.esim
 
 import android.util.Base64
 import com.google.gson.JsonObject
+import me.capcom.smsgateway.modules.iphone.PrivateStore
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
@@ -100,16 +101,23 @@ internal class EsimProvisioning(private val reader: EsimReader, private val serv
     private data class PendingNotification(val sequence: ByteArray, val host: String, val payload: ByteArray)
 
     /** Release the card before talking to the operator. Reopen only to acknowledge delivery. */
-    fun notify(slot: Int, eid: String, rawIccid: ByteArray, operation: Int, authorized: () -> Boolean): Boolean = runCatching {
+    fun notify(
+        slot: Int, eid: String, profile: String, operation: Int, authorized: () -> Boolean,
+        delivered: (String) -> Boolean, recordDelivery: (String) -> Unit
+    ): Boolean = runCatching {
+        fun matches(raw: ByteArray) = raw.size == 10 && PrivateStore.hash(eid + ":" + Es10.decodeIccid(raw)) == profile
         fun checkCard(channel: String) {
             check(authorized() && Es10.readEid(reader.read(channel, Es10.eid)) == eid)
         }
         fun sequences(channel: String) = notificationSequences(
-            reader.read(channel, Es10.bytes("BF2800")), rawIccid, operation
+            reader.read(channel, Es10.bytes("BF2800")), operation, ::matches
         )
         val pending = reader.session(slot, provisioning = true) { channel ->
             checkCard(channel)
-            val seq = sequences(channel).lastOrNull() ?: return@session null
+            val candidates = sequences(channel)
+            if (candidates.isEmpty()) return@session null
+            // Never guess between two pending operations on the same profile.
+            val seq = candidates.single()
             val payload = reader.read(channel, Es10.tlv(0xBF2B, Es10.tlv(0xA0, Es10.tlv(0x80, seq))))
             val list = Es10.root(payload, 0xBF2B).single().also { require(it.tag == 0xA0) }
             val notification = list.children().single()
@@ -119,10 +127,17 @@ internal class EsimProvisioning(private val reader: EsimReader, private val serv
                 else -> error("未知运营商通知")
             }.children()
             require(meta.single { it.tag == 0x80 }.value.contentEquals(seq))
+            require(matches(meta.single { it.tag == 0x5A }.value))
+            require(meta.single { it.tag == 0x81 }.value.getOrNull(1)?.toInt()?.and(255) == operation)
             PendingNotification(seq, meta.single { it.tag == 0x0C }.value.toString(Charsets.UTF_8), notification.encoded)
         } ?: return@runCatching true
         check(authorized())
-        server.post(pending.host, "handleNotification", mapOf("pendingNotification" to b64(pending.payload)), allowEmpty = true)
+        val fingerprint = PrivateStore.hash(b64(pending.payload))
+        if (!delivered(fingerprint)) {
+            server.post(pending.host, "handleNotification", mapOf("pendingNotification" to b64(pending.payload)), allowEmpty = true)
+            // An interrupted local acknowledgement must not resubmit a known successful POST.
+            recordDelivery(fingerprint)
+        }
         reader.session(slot, provisioning = true) { channel ->
             checkCard(channel)
             // A different manager may already have acknowledged this receipt.
@@ -135,7 +150,10 @@ internal class EsimProvisioning(private val reader: EsimReader, private val serv
     }.getOrDefault(false)
 
     companion object {
-        internal fun notificationSequences(data: ByteArray, rawIccid: ByteArray, operation: Int): List<ByteArray> {
+        internal fun notificationSequences(data: ByteArray, rawIccid: ByteArray, operation: Int) =
+            notificationSequences(data, operation) { it.contentEquals(rawIccid) }
+
+        internal fun notificationSequences(data: ByteArray, operation: Int, matches: (ByteArray) -> Boolean): List<ByteArray> {
             val listed = Es10.root(data, 0xBF28).single()
             check(listed.tag == 0xA0)
             return listed.children().mapNotNull { item ->
@@ -143,8 +161,8 @@ internal class EsimProvisioning(private val reader: EsimReader, private val serv
                 val iccid = fields.singleOrNull { it.tag == 0x5A }?.value
                 val mask = fields.singleOrNull { it.tag == 0x81 }?.value
                 val number = fields.singleOrNull { it.tag == 0x80 }?.value
-                number?.takeIf { iccid?.contentEquals(rawIccid) == true && mask != null && mask.size >= 2 &&
-                    (mask[1].toInt() and operation) != 0 && it.size in 1..5 }
+                number?.takeIf { iccid != null && matches(iccid) && mask != null && mask.size >= 2 &&
+                    (mask[1].toInt() and 255) == operation && it.size in 1..5 }
             }
         }
 
